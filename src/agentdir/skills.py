@@ -11,11 +11,6 @@ from .store import AgentDirDependencyError, AgentDirError, init_root, paths_for
 MANAGED_SKILL_MARKER = "<!-- agentdir-managed-skill -->"
 GENERIC_GUIDANCE_START = "<!-- agentdir-managed-generic:start -->"
 GENERIC_GUIDANCE_END = "<!-- agentdir-managed-generic:end -->"
-INTEGRATION_NAMES = ("generic", "codex", "claude", "copilot", "cursor", "windsurf", "rulesync")
-# "all" deliberately excludes rulesync: its source rule is only wanted in repos
-# that actually run rulesync, so it is selected by detection or by name.
-DEFAULT_INTEGRATION_EXPANSION = ("generic", "codex", "claude", "copilot", "cursor", "windsurf")
-BROAD_PROJECT_INTEGRATIONS = ("generic", "claude", "copilot", "cursor", "windsurf")
 
 CODEX_SKILL = f"""---
 name: agentdir
@@ -197,6 +192,175 @@ The agent owns the background recording flow:
 {GENERIC_GUIDANCE_END}
 """
 
+GUIDANCE_BODY = """AgentDir is agent-owned background instrumentation for this repository.
+The engineer installs or adopts it once; agents operate it during normal work.
+
+- Before starting work in an unfamiliar checkout, run `agentdir root --require --quiet`. Exit 0 means an initialized local or shared worktree store is ready; do not decide whether AgentDir is set up from the presence of `.agentdir` in this checkout.
+- If the probe exits 3, run `agentdir adopt --if-needed --gitignore user`. If hook installation is blocked in a restricted linked worktree, rerun it with `--no-hooks`.
+- Then start non-trivial coding work yourself with `agentdir work start "<subsystem: distinctive behavior or constraint>"`. Keep the title concise but retrieval-specific: name the subsystem plus a distinctive behavior or constraint, preserving request terms likely to match prior work.
+- Read the printed context briefing, treat excerpts as previews, and prefer the printed `agentdir work context --pack <pack-id> --expand <number>` command before using a source when implementation details, prior patterns, or exact evidence matter. Then close the review once: repeat `--use` in that command for every useful numbered source (`agentdir work context --use <number> [--use <number> ...] --reason "<how they help>"`), or run `agentdir work context --none-relevant --reason "<why>"`. Use `--skip --reason "<why>"` only when review is impossible; no decision is needed when no sources are presented. Re-open lost output with `agentdir work context --show`.
+- Wrap evidence-bearing commands with `agentdir run -- <command>`.
+- Evidence includes tests, lint, typecheck, builds, doctor checks, release checks, reproduced failures, and diagnostics used in final claims.
+- Do not wrap routine exploration such as `rg`, `sed`, `nl`, `cat`, `ls`, `find`, or quick read-only `git status`.
+- Use `agentdir evidence --brief` and `agentdir timeline` to skim what happened.
+- Record each verification you will rely on with `agentdir claim <family> --passed|--failed`, e.g. `agentdir claim test --passed`. Families: test, lint, typecheck, build, doctor, release.
+- Claim what the evidence shows, including failures. `agentdir audit claims` compares recorded claims against evidence, so a claim that overstates a result is reported as contradicted.
+- Re-recording a family replaces its earlier claim; withdraw one made in error with `agentdir claim <family> --retract`.
+- Use `agentdir report final --format json` or `agentdir work finish --json --brief` for the agent handoff object before final claims when practical.
+- Do not record secrets, private keys, raw environment dumps, or credential-bearing command output."""
+
+RULESYNC_FRONTMATTER = """---
+root: false
+targets: ["*"]
+description: "AgentDir agent-owned background instrumentation for coding agents."
+globs: ["**/*"]
+cursor:
+  alwaysApply: true
+---
+
+"""
+
+
+@dataclass(frozen=True)
+class IntegrationSpec:
+    name: str
+    project_rel_path: Path
+    store_rel_path: Path
+    merge_in_project: bool = False
+    include_in_all: bool = True
+    include_in_broad_project: bool = True
+    markers: tuple[str, str] | None = None
+    heading: str | None = None
+    frontmatter: str = ""
+    footer: str = ""
+    static_content: str | None = None
+    kind: str = "guidance"
+
+
+INTEGRATION_SPECS: dict[str, IntegrationSpec] = {
+    spec.name: spec
+    for spec in (
+        IntegrationSpec(
+            name="generic",
+            project_rel_path=Path("AGENTS.md"),
+            store_rel_path=Path("generic") / "AGENTS.md",
+            merge_in_project=True,
+            include_in_all=True,
+            include_in_broad_project=True,
+            markers=(GENERIC_GUIDANCE_START, GENERIC_GUIDANCE_END),
+            static_content=GENERIC_GUIDANCE_BLOCK,
+            kind="generic",
+        ),
+        IntegrationSpec(
+            name="codex",
+            project_rel_path=Path(".agents") / "skills" / "agentdir" / "SKILL.md",
+            store_rel_path=Path("codex") / "skills" / "agentdir" / "SKILL.md",
+            merge_in_project=False,
+            include_in_all=True,
+            include_in_broad_project=False,
+            markers=None,
+            static_content=CODEX_SKILL,
+            kind="codex",
+        ),
+        IntegrationSpec(
+            name="claude",
+            project_rel_path=Path("CLAUDE.md"),
+            store_rel_path=Path("claude") / "CLAUDE.md",
+            merge_in_project=True,
+            include_in_all=True,
+            include_in_broad_project=True,
+            markers=(
+                "<!-- agentdir-managed-claude:start -->",
+                "<!-- agentdir-managed-claude:end -->",
+            ),
+            heading="# AgentDir for Claude Code",
+        ),
+        IntegrationSpec(
+            name="copilot",
+            project_rel_path=Path(".github") / "copilot-instructions.md",
+            store_rel_path=Path("copilot") / "copilot-instructions.md",
+            merge_in_project=True,
+            include_in_all=True,
+            include_in_broad_project=True,
+            markers=(
+                "<!-- agentdir-managed-copilot:start -->",
+                "<!-- agentdir-managed-copilot:end -->",
+            ),
+            heading="# AgentDir for GitHub Copilot",
+        ),
+        IntegrationSpec(
+            name="cursor",
+            project_rel_path=Path(".cursor") / "rules" / "agentdir.mdc",
+            store_rel_path=Path("cursor") / "agentdir.mdc",
+            merge_in_project=False,
+            include_in_all=True,
+            include_in_broad_project=True,
+            markers=(
+                "<!-- agentdir-managed-cursor:start -->",
+                "<!-- agentdir-managed-cursor:end -->",
+            ),
+            heading="# AgentDir for Cursor",
+            frontmatter=(
+                "---\n"
+                "description: Use AgentDir as invisible evidence capture for agentic engineering.\n"
+                "alwaysApply: true\n"
+                "---\n\n"
+            ),
+        ),
+        IntegrationSpec(
+            name="windsurf",
+            project_rel_path=Path(".windsurf") / "rules" / "agentdir.md",
+            store_rel_path=Path("windsurf") / "agentdir.md",
+            merge_in_project=False,
+            include_in_all=True,
+            include_in_broad_project=True,
+            markers=(
+                "<!-- agentdir-managed-windsurf:start -->",
+                "<!-- agentdir-managed-windsurf:end -->",
+            ),
+            heading="# AgentDir for Windsurf",
+            frontmatter="---\ntrigger: always_on\n---\n\n",
+        ),
+        # "all" deliberately excludes rulesync: its source rule is only wanted in repos
+        # that actually run rulesync, so it is selected by detection or by name.
+        IntegrationSpec(
+            name="rulesync",
+            project_rel_path=Path(".rulesync") / "rules" / "agentdir.md",
+            store_rel_path=Path("rulesync") / "agentdir.md",
+            merge_in_project=False,
+            include_in_all=False,
+            include_in_broad_project=False,
+            markers=(
+                "<!-- agentdir-managed-rulesync:start -->",
+                "<!-- agentdir-managed-rulesync:end -->",
+            ),
+            heading="# AgentDir",
+            frontmatter=RULESYNC_FRONTMATTER,
+            footer=(
+                "This file is the rulesync source for AgentDir guidance. AgentDir manages it in\n"
+                "place of the generated tool files; run `rulesync generate` after it changes."
+            ),
+        ),
+    )
+}
+
+INTEGRATION_NAMES: tuple[str, ...] = tuple(INTEGRATION_SPECS)
+DEFAULT_INTEGRATION_EXPANSION: tuple[str, ...] = tuple(
+    spec.name for spec in INTEGRATION_SPECS.values() if spec.include_in_all
+)
+BROAD_PROJECT_INTEGRATIONS: tuple[str, ...] = tuple(
+    spec.name for spec in INTEGRATION_SPECS.values() if spec.include_in_broad_project
+)
+
+
+def get_integration_spec(name: str) -> IntegrationSpec:
+    spec = INTEGRATION_SPECS.get(name)
+    if spec is None:
+        raise AgentDirError(
+            f"Unknown integration {name!r}; expected one of {', '.join(INTEGRATION_NAMES)} or all"
+        )
+    return spec
+
 
 @dataclass(frozen=True)
 class InstalledSkill:
@@ -346,29 +510,11 @@ def merge_generic_guidance(existing: str) -> str:
 
 
 def codex_skill_path(root: str | Path, *, target: str, cwd: str | Path | None = None) -> Path:
-    if target == "user":
-        return Path.home().expanduser() / ".codex" / "skills" / "agentdir" / "SKILL.md"
-    if target == "store":
-        init_root(root)
-        return paths_for(root).integrations / "codex" / "skills" / "agentdir" / "SKILL.md"
-    if target == "project":
-        project = _require_project_root(cwd, "Project skill target requires a git repository")
-        destination = project / ".agents" / "skills" / "agentdir" / "SKILL.md"
-        _ensure_within_project(project, destination)
-        return destination
-    raise AgentDirError("Unknown Codex skill target; expected user, project, or store")
+    return codex_skill_path_no_create(root, target=target, cwd=cwd, create=True)
 
 
 def generic_guidance_path(root: str | Path, *, target: str, cwd: str | Path | None = None) -> Path:
-    if target == "store":
-        init_root(root)
-        return paths_for(root).integrations / "generic" / "AGENTS.md"
-    if target == "project":
-        project = _require_project_root(cwd, "Project generic guidance target requires a git repository")
-        destination = project / "AGENTS.md"
-        _ensure_within_project(project, destination)
-        return destination
-    raise AgentDirError("Unknown generic guidance target; expected project or store")
+    return generic_guidance_path_no_create(root, target=target, cwd=cwd, create=True)
 
 
 def install_integrations(
@@ -607,31 +753,30 @@ def integration_path(
     cwd: str | Path | None = None,
     create: bool = True,
 ) -> Path:
-    name = normalize_integration_name(name)
+    spec = get_integration_spec(normalize_integration_name(name))
     if target not in {"project", "store"}:
         raise AgentDirError("Unknown integration target; expected project or store")
-    if name == "generic":
+    if spec.kind == "generic":
         return generic_guidance_path_no_create(root, target=target, cwd=cwd, create=create)
-    if name == "codex":
+    if spec.kind == "codex":
         return codex_skill_path_no_create(root, target="store" if target == "store" else "project", cwd=cwd, create=create)
     if target == "store":
         if create:
             init_root(root)
-        filename = _project_integration_relative_path(name).name
-        return paths_for(root).integrations / name / filename
+        return paths_for(root).integrations / spec.store_rel_path
     project = _require_project_root(cwd, "Project integration target requires a git repository")
-    destination = project / _project_integration_relative_path(name)
+    destination = project / spec.project_rel_path
     _ensure_within_project(project, destination)
     return destination
 
 
 def integration_expected_text(name: str) -> str:
-    name = normalize_integration_name(name)
-    if name == "generic":
+    spec = get_integration_spec(normalize_integration_name(name))
+    if spec.kind == "generic":
         return GENERIC_GUIDANCE_BLOCK.rstrip() + "\n"
-    if name == "codex":
-        return CODEX_SKILL
-    return _guidance_block(name)
+    if spec.static_content is not None:
+        return spec.static_content
+    return _guidance_block(spec.name)
 
 
 def expand_integration_names(names: list[str]) -> list[str]:
@@ -700,15 +845,16 @@ def codex_skill_path_no_create(
     cwd: str | Path | None = None,
     create: bool = False,
 ) -> Path:
-    if create:
-        return codex_skill_path(root, target=target, cwd=cwd)
+    spec = INTEGRATION_SPECS["codex"]
     if target == "user":
         return Path.home().expanduser() / ".codex" / "skills" / "agentdir" / "SKILL.md"
     if target == "store":
-        return paths_for(root).integrations / "codex" / "skills" / "agentdir" / "SKILL.md"
+        if create:
+            init_root(root)
+        return paths_for(root).integrations / spec.store_rel_path
     if target == "project":
         project = _require_project_root(cwd, "Project skill target requires a git repository")
-        destination = project / ".agents" / "skills" / "agentdir" / "SKILL.md"
+        destination = project / spec.project_rel_path
         _ensure_within_project(project, destination)
         return destination
     raise AgentDirError("Unknown Codex skill target; expected user, project, or store")
@@ -721,13 +867,14 @@ def generic_guidance_path_no_create(
     cwd: str | Path | None = None,
     create: bool = False,
 ) -> Path:
-    if create:
-        return generic_guidance_path(root, target=target, cwd=cwd)
+    spec = INTEGRATION_SPECS["generic"]
     if target == "store":
-        return paths_for(root).integrations / "generic" / "AGENTS.md"
+        if create:
+            init_root(root)
+        return paths_for(root).integrations / spec.store_rel_path
     if target == "project":
         project = _require_project_root(cwd, "Project generic guidance target requires a git repository")
-        destination = project / "AGENTS.md"
+        destination = project / spec.project_rel_path
         _ensure_within_project(project, destination)
         return destination
     raise AgentDirError("Unknown generic guidance target; expected project or store")
@@ -811,96 +958,44 @@ def _skill_result(name: str, installed: InstalledSkill) -> dict[str, Any]:
 
 
 def _project_integration_relative_path(name: str) -> Path:
-    if name == "claude":
-        return Path("CLAUDE.md")
-    if name == "copilot":
-        return Path(".github") / "copilot-instructions.md"
-    if name == "cursor":
-        return Path(".cursor") / "rules" / "agentdir.mdc"
-    if name == "windsurf":
-        return Path(".windsurf") / "rules" / "agentdir.md"
-    if name == "rulesync":
-        return Path(".rulesync") / "rules" / "agentdir.md"
-    raise AgentDirError(f"Integration {name!r} does not have a project guidance path")
+    spec = INTEGRATION_SPECS.get(name)
+    if spec is None or spec.kind != "guidance":
+        raise AgentDirError(f"Integration {name!r} does not have a project guidance path")
+    return spec.project_rel_path
 
 
 def _can_merge_guidance(name: str, target: str) -> bool:
     if target == "store":
         return False
-    return name in {"generic", "claude", "copilot"}
+    spec = INTEGRATION_SPECS.get(name)
+    return bool(spec and spec.merge_in_project)
 
 
 def _integration_managed(name: str, text: str) -> bool:
     if not text:
         return False
-    if name == "generic":
-        return is_agentdir_managed_generic(text)
-    if name == "codex":
+    spec = get_integration_spec(name)
+    if spec.kind == "codex":
         return is_agentdir_managed_skill(text)
-    return extract_managed_block(text, *_integration_markers(name)) is not None
+    if spec.markers is None:
+        return False
+    return extract_managed_block(text, *spec.markers) is not None
 
 
 def _integration_markers(name: str) -> tuple[str, str]:
-    if name == "generic":
-        return GENERIC_GUIDANCE_START, GENERIC_GUIDANCE_END
-    return f"<!-- agentdir-managed-{name}:start -->", f"<!-- agentdir-managed-{name}:end -->"
-
-
-GUIDANCE_BODY = """AgentDir is agent-owned background instrumentation for this repository.
-The engineer installs or adopts it once; agents operate it during normal work.
-
-- Before starting work in an unfamiliar checkout, run `agentdir root --require --quiet`. Exit 0 means an initialized local or shared worktree store is ready; do not decide whether AgentDir is set up from the presence of `.agentdir` in this checkout.
-- If the probe exits 3, run `agentdir adopt --if-needed --gitignore user`. If hook installation is blocked in a restricted linked worktree, rerun it with `--no-hooks`.
-- Then start non-trivial coding work yourself with `agentdir work start "<subsystem: distinctive behavior or constraint>"`. Keep the title concise but retrieval-specific: name the subsystem plus a distinctive behavior or constraint, preserving request terms likely to match prior work.
-- Read the printed context briefing, treat excerpts as previews, and prefer the printed `agentdir work context --pack <pack-id> --expand <number>` command before using a source when implementation details, prior patterns, or exact evidence matter. Then close the review once: repeat `--use` in that command for every useful numbered source (`agentdir work context --use <number> [--use <number> ...] --reason "<how they help>"`), or run `agentdir work context --none-relevant --reason "<why>"`. Use `--skip --reason "<why>"` only when review is impossible; no decision is needed when no sources are presented. Re-open lost output with `agentdir work context --show`.
-- Wrap evidence-bearing commands with `agentdir run -- <command>`.
-- Evidence includes tests, lint, typecheck, builds, doctor checks, release checks, reproduced failures, and diagnostics used in final claims.
-- Do not wrap routine exploration such as `rg`, `sed`, `nl`, `cat`, `ls`, `find`, or quick read-only `git status`.
-- Use `agentdir evidence --brief` and `agentdir timeline` to skim what happened.
-- Record each verification you will rely on with `agentdir claim <family> --passed|--failed`, e.g. `agentdir claim test --passed`. Families: test, lint, typecheck, build, doctor, release.
-- Claim what the evidence shows, including failures. `agentdir audit claims` compares recorded claims against evidence, so a claim that overstates a result is reported as contradicted.
-- Re-recording a family replaces its earlier claim; withdraw one made in error with `agentdir claim <family> --retract`.
-- Use `agentdir report final --format json` or `agentdir work finish --json --brief` for the agent handoff object before final claims when practical.
-- Do not record secrets, private keys, raw environment dumps, or credential-bearing command output."""
-
-RULESYNC_FRONTMATTER = """---
-root: false
-targets: ["*"]
-description: "AgentDir agent-owned background instrumentation for coding agents."
-globs: ["**/*"]
-cursor:
-  alwaysApply: true
----
-
-"""
+    spec = get_integration_spec(name)
+    if spec.markers is None:
+        raise AgentDirError(f"Integration {name!r} does not use managed block markers")
+    return spec.markers
 
 
 def _guidance_block(name: str) -> str:
+    spec = get_integration_spec(name)
+    if spec.static_content is not None:
+        return spec.static_content
     start, end = _integration_markers(name)
-    if name == "rulesync":
-        return f"""{RULESYNC_FRONTMATTER}{start}
-# AgentDir
-
-{GUIDANCE_BODY}
-
-This file is the rulesync source for AgentDir guidance. AgentDir manages it in
-place of the generated tool files; run `rulesync generate` after it changes.
-{end}
-"""
-    title = {
-        "claude": "Claude Code",
-        "copilot": "GitHub Copilot",
-        "cursor": "Cursor",
-        "windsurf": "Windsurf",
-    }[name]
-    frontmatter = ""
-    if name == "cursor":
-        frontmatter = "---\ndescription: Use AgentDir as invisible evidence capture for agentic engineering.\nalwaysApply: true\n---\n\n"
-    elif name == "windsurf":
-        frontmatter = "---\ntrigger: always_on\n---\n\n"
-    return f"""{frontmatter}{start}
-# AgentDir for {title}
-
-{GUIDANCE_BODY}
-{end}
-"""
+    sections = [f"{spec.heading}\n\n{GUIDANCE_BODY}"]
+    if spec.footer:
+        sections.append(spec.footer)
+    body = "\n\n".join(sections)
+    return f"{spec.frontmatter}{start}\n{body}\n{end}\n"

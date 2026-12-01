@@ -478,9 +478,10 @@ def test_finish_cannot_end_a_concurrently_started_replacement_session(
         return real_control_emit(*args, **kwargs)
 
     @contextmanager
-    def observed_pointer_lock(root):
+    def observed_pointer_lock(root, *args, **kwargs):
         if current_thread().ident == starter_ident["value"]:
-            digest = hashlib.sha256(b"active-session-pointer").hexdigest()[:24]
+            key = sessions.session_pointer_lock_key(root, *args, **kwargs)
+            digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
             lock_path = store / "state" / f".lifecycle-{digest}.lock"
             with lock_path.open("a+", encoding="utf-8") as probe:
                 try:
@@ -491,7 +492,7 @@ def test_finish_cannot_end_a_concurrently_started_replacement_session(
                     probe_blocked["value"] = False
                     fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
             pointer_probe_complete.set()
-        with real_pointer_lock(root):
+        with real_pointer_lock(root, *args, **kwargs):
             yield
 
     def start_replacement():
@@ -562,7 +563,8 @@ def test_work_start_cannot_partially_mutate_a_session_being_finished(
 
     @contextmanager
     def observed_lifecycle_lock(root, key):
-        if current_thread().ident == starter_ident["value"] and key == "work-start":
+        expected_key = control.work_start_lock_key(store, cwd=repo)
+        if current_thread().ident == starter_ident["value"] and key == expected_key:
             digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
             lock_path = store / "state" / f".lifecycle-{digest}.lock"
             with lock_path.open("a+", encoding="utf-8") as probe:
@@ -635,9 +637,10 @@ def test_work_start_serializes_direct_active_session_replacement(
         return real_emit_pack(*args, **kwargs)
 
     @contextmanager
-    def observed_pointer_lock(root):
+    def observed_pointer_lock(root, *args, **kwargs):
         if current_thread().ident == replacement_ident["value"]:
-            digest = hashlib.sha256(b"active-session-pointer").hexdigest()[:24]
+            key = sessions.session_pointer_lock_key(root, *args, **kwargs)
+            digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
             lock_path = store / "state" / f".lifecycle-{digest}.lock"
             with lock_path.open("a+", encoding="utf-8") as probe:
                 try:
@@ -648,7 +651,7 @@ def test_work_start_serializes_direct_active_session_replacement(
                     probe_blocked["value"] = False
                     fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
             pointer_probe_complete.set()
-        with real_pointer_lock(root):
+        with real_pointer_lock(root, *args, **kwargs):
             yield
 
     def replace_session():
@@ -681,3 +684,118 @@ def test_work_start_serializes_direct_active_session_replacement(
     assert [row["session_id"] for row in work_starts] == [started["session"]["session_id"]]
     assert replacement.session_id == "replacement-session"
     assert current["session_id"] == "replacement-session"
+
+
+def test_lifecycle_lock_times_out_with_state_error_and_preserves_reentrancy(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from agentdir.locking import LOCK_TIMEOUT_ENV, lifecycle_lock
+    from agentdir.store import AgentDirConfigError, AgentDirStateError, init_root
+
+    store = init_root(tmp_path / "store").root
+    lock_key = "work-start:checkout-contended"
+    lock_acquired = Event()
+    release_lock = Event()
+    reentered: dict[str, bool] = {"ok": False}
+
+    def hold_lock() -> None:
+        with lifecycle_lock(store, lock_key):
+            with lifecycle_lock(store, lock_key, timeout=0):
+                reentered["ok"] = True
+            lock_acquired.set()
+            assert release_lock.wait(5)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        holder = pool.submit(hold_lock)
+        assert lock_acquired.wait(5)
+        try:
+            try:
+                with lifecycle_lock(store, lock_key, timeout=0.05):
+                    pass
+            except AgentDirStateError as exc:
+                assert lock_key in str(exc)
+            else:
+                raise AssertionError("expected contended lifecycle_lock to time out")
+
+            monkeypatch.setenv(LOCK_TIMEOUT_ENV, "0.05")
+            try:
+                with lifecycle_lock(store, lock_key):
+                    pass
+            except AgentDirStateError as exc:
+                assert lock_key in str(exc)
+            else:
+                raise AssertionError("expected AGENTDIR_LOCK_TIMEOUT to trigger timeout")
+        finally:
+            release_lock.set()
+        holder.result(timeout=5)
+
+    assert reentered["ok"] is True
+
+    monkeypatch.setenv(LOCK_TIMEOUT_ENV, "not-a-number")
+    try:
+        with lifecycle_lock(store, lock_key):
+            pass
+    except AgentDirConfigError as exc:
+        assert LOCK_TIMEOUT_ENV in str(exc)
+    else:
+        raise AssertionError("expected invalid AGENTDIR_LOCK_TIMEOUT to raise AgentDirConfigError")
+
+
+def test_start_work_handles_active_session_ending_during_unlocked_context_build(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import agentdir.control as control
+    import agentdir.sessions as sessions
+
+    repo = init_repo(tmp_path / "repo")
+    prior = tmp_path / "prior.txt"
+    prior.write_text("checkout redirect unlocked rebuild marker", encoding="utf-8")
+    run_cli("session", "start", "--id", "prior-context", cwd=repo)
+    run_cli("emit", "--type", "agent.message", "--body", str(prior), cwd=repo)
+    run_cli("session", "end", "--summary", str(prior), cwd=repo)
+    first = json.loads(
+        run_cli("work", "start", "initial task", "--no-context", "--json", cwd=repo).stdout
+    )
+    first_session_id = first["session"]["session_id"]
+    store = repo / ".agentdir"
+
+    build_paused = Event()
+    release_build = Event()
+    build_calls: list[str | None] = []
+    real_build_pack = control.build_context_pack
+
+    def observed_build_pack(*args, **kwargs):
+        build_calls.append(kwargs.get("session_id"))
+        if len(build_calls) == 1:
+            build_paused.set()
+            if not release_build.wait(5):
+                raise AssertionError("timed out waiting to release build_context_pack")
+        return real_build_pack(*args, **kwargs)
+
+    monkeypatch.setattr(control, "build_context_pack", observed_build_pack)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        start_future = pool.submit(
+            control.start_work,
+            store,
+            "checkout redirect unlocked rebuild marker",
+            emit_context=True,
+        )
+        assert build_paused.wait(5)
+        try:
+            # Must not block on start_work because build_context_pack runs unlocked.
+            finished = control.finish_work(store, run_health_check=False)
+        finally:
+            release_build.set()
+        started = start_future.result(timeout=5)
+
+    run_cli("index", "update", cwd=repo)
+    work_starts = query_rows(store, "work.started")
+    current = sessions.read_current_session(store)
+    assert finished["ended_session"]["session_id"] == first_session_id
+    assert build_calls == [first_session_id, None]
+    assert started["session"]["session_id"] != first_session_id
+    assert current is not None and current.session_id == started["session"]["session_id"]
+    assert [row["session_id"] for row in work_starts].count(first_session_id) == 1
+    assert [row["session_id"] for row in work_starts].count(started["session"]["session_id"]) == 1

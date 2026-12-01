@@ -12,6 +12,7 @@ from .artifacts import artifact_path
 from .envelope import ParsedEnvelope, header_value, parse_envelope, validate_required
 from .git import git_common_root
 from .hooks import hooks_manifest_issues
+from .index import connect_index_path
 from .mailbox import iter_records
 from .redaction import looks_secret_bearing
 from .secrets import scan_secret_records
@@ -220,7 +221,7 @@ def _index_unfolded_headers(index_path: Path) -> int:
     if not index_path.is_file():
         return 0
     try:
-        with contextlib.closing(sqlite3.connect(index_path)) as conn:
+        with contextlib.closing(connect_index_path(index_path, enable_wal=False)) as conn:
             if not _table_exists(conn, "headers"):
                 return 0
             return sum(
@@ -242,7 +243,7 @@ def _index_secret_findings(index_path: Path) -> list[str]:
         ("memory_documents", "id", ("body_text",)),
     )
     try:
-        with contextlib.closing(sqlite3.connect(index_path)) as conn:
+        with contextlib.closing(connect_index_path(index_path, enable_wal=False)) as conn:
             for table, id_column, columns in tables:
                 if not _table_exists(conn, table):
                     continue

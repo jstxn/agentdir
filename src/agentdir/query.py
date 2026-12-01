@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from .index import connect_index, update_index
+from .index import connect_index, connect_index_path, update_index
 from .store import require_root
 
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
@@ -41,7 +41,7 @@ def _index_ready(index_path: Path) -> bool:
     if not index_path.is_file() or index_path.stat().st_size == 0:
         return False
     try:
-        with contextlib.closing(sqlite3.connect(index_path)) as conn:
+        with contextlib.closing(connect_index_path(index_path, enable_wal=False)) as conn:
             row = conn.execute(
                 "select 1 from sqlite_master where type = 'table' and name = 'messages'"
             ).fetchone()

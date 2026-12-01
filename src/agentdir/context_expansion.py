@@ -104,7 +104,7 @@ def expand_context_source(
     # Active-session ownership and receipt creation are one transaction. The
     # same locks also make an expansion either wholly before or wholly after a
     # terminal context decision and session end.
-    with session_pointer_lock(paths.root):
+    with session_pointer_lock(paths.root, session_id=session_id):
         with lifecycle_lock(paths.root, f"session:{session_id}"):
             with lifecycle_lock(paths.root, f"pack:{pack_id}"):
                 if not pre_updated or _session_state_snapshot(paths, session_id) != before_snapshot:

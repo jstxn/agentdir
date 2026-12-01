@@ -59,11 +59,13 @@ from .sessions import (
     session_git_cwd,
     session_pointer_lock,
     session_workspace_cwd,
+    workspace_lock_scope,
     write_session_state,
 )
 from .store import (
     AgentDirError,
     AgentDirStateError,
+    RootPaths,
     init_root,
     paths_for,
     require_root,
@@ -75,6 +77,19 @@ EVENT_WORK_FINISHED = "work.finished"
 EVENT_WORK_REPORT_FINAL = "work.report.final"
 
 _UNSET = object()
+_MAX_WORK_START_COMMIT_ATTEMPTS = 3
+_MAX_LOCK_SCOPE_RETRIES = 3
+
+
+def work_start_lock_key(
+    root: str | Path,
+    *,
+    cwd: str | Path | None = None,
+    session_id: str | None = None,
+    scope: str | None = None,
+) -> str:
+    resolved_scope = scope or workspace_lock_scope(root, cwd=cwd, session_id=session_id)
+    return f"work-start:{resolved_scope}"
 
 
 def _repo_cwd_for_root(root: Path, explicit_root: bool) -> Path | None:
@@ -329,22 +344,98 @@ def start_work(
     invocation: tuple[str, ...] = ("agentdir",),
 ) -> dict[str, Any]:
     paths = init_root(root)
-    with lifecycle_lock(paths.root, "work-start"):
-        with session_pointer_lock(paths.root):
-            return _start_work_locked(
+    for _ in range(_MAX_WORK_START_COMMIT_ATTEMPTS):
+        existing = read_current_session(paths.root)
+        active_session = existing if existing and existing.status == "active" else None
+        before_snapshot = (
+            _session_maildir_snapshot(paths, active_session.session_id)
+            if active_session is not None
+            else None
+        )
+        if active_session is not None or emit_context:
+            update_index(paths.root)
+        if active_session is not None:
+            _ensure_no_blocking_context_pack(
                 paths.root,
-                task,
-                actor=actor,
-                emit_context=emit_context,
-                federated=federated,
-                federation_group=federation_group,
-                memory_limit=memory_limit,
-                evidence_limit=evidence_limit,
-                recent_limit=recent_limit,
-                min_score=min_score,
-                retrieval_mode=retrieval_mode,
-                invocation=invocation,
+                active_session.session_id,
+                invocation,
             )
+
+        pack = _prepare_work_start_pack(
+            paths.root,
+            task,
+            active_session=active_session,
+            emit_context=emit_context,
+            federated=federated,
+            federation_group=federation_group,
+            memory_limit=memory_limit,
+            evidence_limit=evidence_limit,
+            recent_limit=recent_limit,
+            min_score=min_score,
+            retrieval_mode=retrieval_mode,
+        )
+
+        prepared_session_id = active_session.session_id if active_session is not None else None
+        scope = workspace_lock_scope(paths.root, session_id=prepared_session_id)
+        with lifecycle_lock(paths.root, work_start_lock_key(paths.root, scope=scope)):
+            with session_pointer_lock(paths.root, scope=scope):
+                locked_existing = read_current_session(paths.root)
+                locked_active = (
+                    locked_existing
+                    if locked_existing and locked_existing.status == "active"
+                    else None
+                )
+                locked_session_id = (
+                    locked_active.session_id if locked_active is not None else None
+                )
+                locked_scope = workspace_lock_scope(
+                    paths.root,
+                    session_id=locked_session_id,
+                )
+                if locked_scope != scope:
+                    continue
+
+                if locked_session_id != prepared_session_id:
+                    if emit_context:
+                        continue
+                    if locked_active is not None:
+                        update_index(paths.root)
+                        _ensure_no_blocking_context_pack(
+                            paths.root,
+                            locked_active.session_id,
+                            invocation,
+                        )
+                elif locked_active is not None and (
+                    not paths.index_path.is_file()
+                    or _session_maildir_snapshot(paths, locked_active.session_id)
+                    != before_snapshot
+                ):
+                    update_index(paths.root)
+                    _ensure_no_blocking_context_pack(
+                        paths.root,
+                        locked_active.session_id,
+                        invocation,
+                    )
+
+                return _commit_work_start_locked(
+                    paths.root,
+                    task,
+                    active_session=locked_active,
+                    pack=pack,
+                    actor=actor,
+                    emit_context=emit_context,
+                    federated=federated,
+                    federation_group=federation_group,
+                    memory_limit=memory_limit,
+                    evidence_limit=evidence_limit,
+                    recent_limit=recent_limit,
+                    min_score=min_score,
+                    retrieval_mode=retrieval_mode,
+                    lock_scope=scope,
+                )
+    raise AgentDirStateError(
+        "Active session changed repeatedly while preparing work start; retry the command"
+    )
 
 
 def _validate_federation_target(root: Path, federation_group: str | None) -> None:
@@ -360,11 +451,70 @@ def _validate_federation_target(root: Path, federation_group: str | None) -> Non
         raise AgentDirError("No registered roots; run agentdir roots register <root>")
 
 
-def _start_work_locked(
+def _session_maildir_snapshot(
+    paths: RootPaths,
+    session_id: str,
+) -> tuple[tuple[str, ...], ...]:
+    def _dir_names(directory: Path) -> tuple[str, ...]:
+        try:
+            return tuple(sorted(entry.name for entry in directory.iterdir()))
+        except OSError:
+            return ()
+
+    live = paths.sessions / session_id / "Maildir"
+    archived = paths.archives / "sessions" / session_id / "Maildir"
+    return (
+        _dir_names(live / "new"),
+        _dir_names(live / "cur"),
+        _dir_names(archived / "new"),
+        _dir_names(archived / "cur"),
+    )
+
+
+def _ensure_no_blocking_context_pack(
+    root: Path,
+    session_id: str,
+    invocation: tuple[str, ...],
+) -> None:
+    previous_context = build_context_projection(
+        root,
+        session_id,
+        rebuild=False,
+    )
+    previous_audit = previous_context["blocking_audit"]
+    if not previous_audit:
+        return
+    context_prefix = _scoped_command_prefix(
+        invocation,
+        ("work", "context"),
+        root,
+    )
+    previous_pack_id = previous_audit["pack_id"]
+    if previous_audit.get("error"):
+        raise AgentDirStateError(
+            f"Context pack {previous_pack_id} cannot be audited and cannot be superseded: "
+            f"{previous_audit['error']}"
+        )
+    if not previous_audit.get("finish_allowed", False):
+        if previous_audit.get("review_status") != "pending":
+            raise AgentDirStateError(
+                f"Context pack {previous_pack_id} is "
+                f"{previous_audit.get('review_status') or 'invalid'} and cannot be superseded"
+            )
+        raise AgentDirStateError(
+            f"Context review is still pending for {previous_pack_id}. "
+            f"Re-open it with `{context_prefix} --show --pack {previous_pack_id}`, then run "
+            f"`{context_prefix} --pack {previous_pack_id} "
+            "--use <number> [--use <number> ...] --reason \"<how they help>\"` "
+            "in one terminal review, or record a reasoned no-relevant decision."
+        )
+
+
+def _prepare_work_start_pack(
     root: Path,
     task: str,
     *,
-    actor: str,
+    active_session: SessionState | None,
     emit_context: bool,
     federated: bool,
     federation_group: str | None,
@@ -373,49 +523,10 @@ def _start_work_locked(
     recent_limit: int,
     min_score: float,
     retrieval_mode: str,
-    invocation: tuple[str, ...],
 ) -> dict[str, Any]:
-    paths = paths_for(root)
-    existing = read_current_session(paths.root)
-    active_session = existing if existing and existing.status == "active" else None
-    if active_session is not None or emit_context:
-        update_index(paths.root)
-    if active_session is not None:
-        previous_context = build_context_projection(
-            paths.root,
-            active_session.session_id,
-            rebuild=False,
-        )
-        previous_audit = previous_context["blocking_audit"]
-        if previous_audit:
-            context_prefix = _scoped_command_prefix(
-                invocation,
-                ("work", "context"),
-                paths.root,
-            )
-            previous_pack_id = previous_audit["pack_id"]
-            if previous_audit.get("error"):
-                raise AgentDirStateError(
-                    f"Context pack {previous_pack_id} cannot be audited and cannot be superseded: "
-                    f"{previous_audit['error']}"
-                )
-            if not previous_audit.get("finish_allowed", False):
-                if previous_audit.get("review_status") != "pending":
-                    raise AgentDirStateError(
-                        f"Context pack {previous_pack_id} is "
-                        f"{previous_audit.get('review_status') or 'invalid'} and cannot be superseded"
-                    )
-                raise AgentDirStateError(
-                    f"Context review is still pending for {previous_pack_id}. "
-                    f"Re-open it with `{context_prefix} --show --pack {previous_pack_id}`, then run "
-                    f"`{context_prefix} --pack {previous_pack_id} "
-                    "--use <number> [--use <number> ...] --reason \"<how they help>\"` "
-                    "in one terminal review, or record a reasoned no-relevant decision."
-                )
-
     if emit_context:
         if active_session is None:
-            upcoming_workspace = workspace_name(session_workspace_cwd(paths.root))
+            upcoming_workspace = workspace_name(session_workspace_cwd(root))
             filtered_query = _context_retrieval_query(task, upcoming_workspace)
             unfiltered_query = _context_retrieval_query(task, None)
             build_task = filtered_query if filtered_query != unfiltered_query else task
@@ -424,9 +535,9 @@ def _start_work_locked(
             build_task = task
             effective_query = _context_retrieval_query(task, active_session.workspace)
         if (federated or federation_group) and not effective_query:
-            _validate_federation_target(paths.root, federation_group)
+            _validate_federation_target(root, federation_group)
         pack = build_context_pack(
-            paths.root,
+            root,
             build_task,
             session_id=active_session.session_id if active_session is not None else None,
             memory_limit=memory_limit,
@@ -440,30 +551,55 @@ def _start_work_locked(
             rebuild=False,
         )
         pack["task"] = task
-    else:
-        effective_retrieval_mode = resolve_retrieval_mode(paths.root, retrieval_mode)
-        pack = {
-            "task": task,
-            "retrieval_query": "",
-            "retrieval_query_state": "disabled",
-            "session_id": active_session.session_id if active_session is not None else None,
-            "memory_hits": [],
-            "evidence": [],
-            "recent_session_summaries": [],
-            "federated": False,
-            "federation_group": None,
-            "retrieval_mode": effective_retrieval_mode,
-            "requested_retrieval_mode": retrieval_mode,
-            "instructions": [],
-        }
+        return pack
 
+    effective_retrieval_mode = resolve_retrieval_mode(root, retrieval_mode)
+    return {
+        "task": task,
+        "retrieval_query": "",
+        "retrieval_query_state": "disabled",
+        "session_id": active_session.session_id if active_session is not None else None,
+        "memory_hits": [],
+        "evidence": [],
+        "recent_session_summaries": [],
+        "federated": False,
+        "federation_group": None,
+        "retrieval_mode": effective_retrieval_mode,
+        "requested_retrieval_mode": retrieval_mode,
+        "instructions": [],
+    }
+
+
+def _commit_work_start_locked(
+    root: Path,
+    task: str,
+    *,
+    active_session: SessionState | None,
+    pack: dict[str, Any],
+    actor: str,
+    emit_context: bool,
+    federated: bool,
+    federation_group: str | None,
+    memory_limit: int,
+    evidence_limit: int,
+    recent_limit: int,
+    min_score: float,
+    retrieval_mode: str,
+    lock_scope: str,
+) -> dict[str, Any]:
+    paths = paths_for(root)
     if active_session is None:
-        session = ensure_session(paths.root, title=task, actor=actor)
+        session = ensure_session(
+            paths.root,
+            title=task,
+            actor=actor,
+            _lock_scope=lock_scope,
+        )
     else:
         session = active_session
         if session.title != task:
             session.title = task
-            write_session_state(paths.root, session)
+            write_session_state(paths.root, session, _lock_scope=lock_scope)
     pack["session_id"] = session.session_id
     emit_event(
         paths.root,
@@ -870,23 +1006,38 @@ def finish_work(
     paths = require_root(root)
     if session_id is not None:
         validate_id(session_id, "session id")
+        initial_session_id = session_id
     else:
-        require_current_session(paths.root)
+        initial_session_id = require_current_session(paths.root).session_id
     doctor = run_doctor(paths.root).as_dict() if run_health_check else None
-    with lifecycle_lock(paths.root, "work-start"):
-        with session_pointer_lock(paths.root):
-            resolved_session_id = _resolve_session_id_for_finish(paths.root, session_id)
-            with lifecycle_lock(paths.root, f"session:{resolved_session_id}"):
-                return _finish_work_locked(
-                    paths.root,
-                    session_id=resolved_session_id,
-                    actor=actor,
-                    run_health_check=run_health_check,
-                    doctor=doctor,
-                    end=end,
-                    claims_text=claims_text,
-                    invocation=invocation,
-                )
+    scope = workspace_lock_scope(paths.root, session_id=initial_session_id)
+    for _ in range(_MAX_LOCK_SCOPE_RETRIES):
+        with lifecycle_lock(paths.root, work_start_lock_key(paths.root, scope=scope)):
+            with session_pointer_lock(paths.root, scope=scope):
+                resolved_session_id = _resolve_session_id_for_finish(paths.root, session_id)
+                if session_id is None:
+                    actual_scope = workspace_lock_scope(
+                        paths.root,
+                        session_id=resolved_session_id,
+                    )
+                    if actual_scope != scope:
+                        scope = actual_scope
+                        continue
+                with lifecycle_lock(paths.root, f"session:{resolved_session_id}"):
+                    return _finish_work_locked(
+                        paths.root,
+                        session_id=resolved_session_id,
+                        actor=actor,
+                        run_health_check=run_health_check,
+                        doctor=doctor,
+                        end=end,
+                        claims_text=claims_text,
+                        invocation=invocation,
+                        lock_scope=scope,
+                    )
+    raise AgentDirStateError(
+        "Active session workspace changed repeatedly while finishing work; retry the command"
+    )
 
 
 def _resolve_session_id_for_finish(root: Path, session_id: str | None) -> str:
@@ -913,6 +1064,7 @@ def _finish_work_locked(
     end: bool,
     claims_text: str | None,
     invocation: tuple[str, ...],
+    lock_scope: str | None = None,
 ) -> dict[str, Any]:
     paths = require_root(root)
     report = build_final_report(
@@ -1001,6 +1153,7 @@ def _finish_work_locked(
             summary="AgentDir work finished; final report emitted.",
             actor=actor,
             expected_session_id=resolved_session_id,
+            _lock_scope=lock_scope,
         )
     return {
         "report": report,

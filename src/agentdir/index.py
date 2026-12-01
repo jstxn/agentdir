@@ -28,6 +28,21 @@ from .memory import (
 from .store import RootPaths, discover_mailboxes, paths_for, require_root
 
 SQLITE_BUSY_TIMEOUT_MS = 5000
+RACY_WATERMARK_WINDOW_NS = 2_000_000_000
+_SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+_SQLITE_BUSY = getattr(sqlite3, "SQLITE_BUSY", 5)
+_SQLITE_LOCKED = getattr(sqlite3, "SQLITE_LOCKED", 6)
+
+MAILBOX_WATERMARKS_DDL = """
+create table if not exists mailbox_watermarks (
+  mailbox_path text not null,
+  state text not null,
+  mtime_ns integer not null,
+  ctime_ns integer not null,
+  scanned_at_ns integer not null,
+  primary key (mailbox_path, state)
+)
+"""
 
 ROWID_INDEXES: tuple[tuple[str, str], ...] = (
     (
@@ -115,11 +130,22 @@ class IndexResult:
     duplicates: dict[str, list[str]] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class _MailboxStateDir:
+    kind: str
+    mailbox: Path
+    mailbox_path: str
+    state: str
+    mtime_ns: int
+    ctime_ns: int
+
+
 def now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
 def _ensure_rowid_indexes(conn: sqlite3.Connection) -> None:
+    conn.execute(MAILBOX_WATERMARKS_DDL)
     existing = {
         row[0]
         for row in conn.execute("select name from sqlite_master where type = 'index'")
@@ -147,13 +173,28 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
         conn.execute("insert or replace into metadata(key, value) values('fts5', 'no')")
 
 
+def connect_index_path(
+    index_path: str | Path,
+    *,
+    enable_wal: bool = True,
+) -> sqlite3.Connection:
+    conn = sqlite3.connect(index_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"pragma busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
+        if enable_wal:
+            conn.execute("pragma journal_mode = WAL")
+            conn.execute("pragma synchronous = NORMAL")
+        conn.execute("pragma foreign_keys = on")
+        return conn
+    except Exception:
+        conn.close()
+        raise
+
+
 def connect_index(root: str | Path) -> sqlite3.Connection:
     paths = require_root(root)
-    conn = sqlite3.connect(paths.index_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)
-    conn.row_factory = sqlite3.Row
-    conn.execute(f"pragma busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
-    conn.execute("pragma foreign_keys = on")
-    return conn
+    return connect_index_path(paths.index_path, enable_wal=True)
 
 
 @contextmanager
@@ -223,9 +264,10 @@ def _is_rebuildable_index_error(exc: sqlite3.DatabaseError) -> bool:
 
 
 def _index_schema_current(index_path: Path) -> bool:
+    if not index_path.is_file() or index_path.stat().st_size == 0:
+        return False
     try:
-        with closing(sqlite3.connect(index_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)) as conn:
-            conn.execute(f"pragma busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
+        with closing(connect_index_path(index_path, enable_wal=False)) as conn:
             row = conn.execute("select value from metadata where key = 'schema_version'").fetchone()
     except sqlite3.DatabaseError as exc:
         if _is_lock_error(exc):
@@ -234,18 +276,102 @@ def _index_schema_current(index_path: Path) -> bool:
     return bool(row) and row[0] == "3"
 
 
+def _sqlite_sidecar_paths(db_path: Path) -> tuple[Path, ...]:
+    return tuple(db_path.with_name(f"{db_path.name}{suffix}") for suffix in _SQLITE_SIDECAR_SUFFIXES)
+
+
+def _unlink_sqlite_sidecars(db_path: Path) -> None:
+    for sidecar in _sqlite_sidecar_paths(db_path):
+        try:
+            sidecar.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _backup_database(source: sqlite3.Connection, target: sqlite3.Connection) -> None:
+    deadline = time.monotonic() + (SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+
+    def _progress(status: int, _remaining: int, _total: int) -> None:
+        if status in (_SQLITE_BUSY, _SQLITE_LOCKED) and time.monotonic() >= deadline:
+            raise sqlite3.OperationalError("database is locked")
+
+    source.backup(target, progress=_progress, sleep=0.05)
+
+
+def _discover_mailbox_dirs(root: Path) -> dict[tuple[str, str], _MailboxStateDir]:
+    discovered: dict[tuple[str, str], _MailboxStateDir] = {}
+    for kind, mailbox in discover_mailboxes(root):
+        rel_mailbox = str(mailbox.relative_to(root))
+        for state in ("new", "cur"):
+            state_dir = mailbox / state
+            try:
+                st = state_dir.stat()
+            except OSError:
+                continue
+            discovered[(rel_mailbox, state)] = _MailboxStateDir(
+                kind=kind,
+                mailbox=mailbox,
+                mailbox_path=rel_mailbox,
+                state=state,
+                mtime_ns=st.st_mtime_ns,
+                ctime_ns=st.st_ctime_ns,
+            )
+    return discovered
+
+
+def _watermark_is_fresh(
+    stored: tuple[int, int, int] | None,
+    *,
+    mtime_ns: int,
+    ctime_ns: int,
+    now_ns: int,
+) -> bool:
+    if stored is None:
+        return False
+    wm_mtime_ns, wm_ctime_ns, wm_scanned_at_ns = stored
+    if wm_mtime_ns != mtime_ns or wm_ctime_ns != ctime_ns:
+        return False
+    if now_ns - mtime_ns < RACY_WATERMARK_WINDOW_NS:
+        return False
+    if wm_scanned_at_ns - wm_mtime_ns < RACY_WATERMARK_WINDOW_NS:
+        return False
+    return True
+
+
 def _update_into(conn: sqlite3.Connection, root: str | Path) -> IndexResult:
     _ensure_rowid_indexes(conn)
     paths = paths_for(root)
-    existing: dict[str, int] = {
-        row["file_path"]: row["id"]
-        for row in conn.execute("select id, file_path from messages")
+    scan_start_ns = time.time_ns()
+
+    stored_watermarks: dict[tuple[str, str], tuple[int, int, int]] = {
+        (row["mailbox_path"], row["state"]): (
+            int(row["mtime_ns"]),
+            int(row["ctime_ns"]),
+            int(row["scanned_at_ns"]),
+        )
+        for row in conn.execute(
+            "select mailbox_path, state, mtime_ns, ctime_ns, scanned_at_ns from mailbox_watermarks"
+        )
     }
-    on_disk: dict[str, tuple[str, Path, str, Path]] = {}
-    for kind, mailbox in discover_mailboxes(root):
-        for record in iter_records(mailbox):
-            relative = str(record.path.relative_to(paths.root))
-            on_disk[relative] = (kind, record.mailbox, record.state, record.path)
+
+    discovered_dirs = _discover_mailbox_dirs(paths.root)
+    dirs_to_scan: dict[tuple[str, str], _MailboxStateDir] = {
+        key: entry
+        for key, entry in discovered_dirs.items()
+        if not _watermark_is_fresh(
+            stored_watermarks.get(key),
+            mtime_ns=entry.mtime_ns,
+            ctime_ns=entry.ctime_ns,
+            now_ns=scan_start_ns,
+        )
+    }
+    removed_watermark_keys = set(stored_watermarks.keys()) - set(discovered_dirs.keys())
+
+    message_dirs = {
+        (row["mailbox_path"], row["state"])
+        for row in conn.execute("select distinct mailbox_path, state from messages")
+    }
+    deleted_dirs = message_dirs - set(discovered_dirs.keys())
 
     result = IndexResult()
     affected_sessions: set[str] = set()
@@ -290,9 +416,39 @@ def _update_into(conn: sqlite3.Connection, root: str | Path) -> IndexResult:
                 row["session_id"] for row in excluded_rows if row["session_id"]
             )
 
-    removed_ids = [existing[path] for path in existing.keys() - on_disk.keys()]
+    existing_by_dir: dict[tuple[str, str], dict[str, int]] = defaultdict(dict)
+    if dirs_to_scan or deleted_dirs:
+        for row in conn.execute("select id, file_path, mailbox_path, state from messages"):
+            existing_by_dir[(row["mailbox_path"], row["state"])][row["file_path"]] = row["id"]
+
+    removed_ids: list[int] = []
+    for deleted_key in deleted_dirs:
+        removed_ids.extend(existing_by_dir[deleted_key].values())
+
+    to_insert: dict[str, tuple[str, Path, str, Path]] = {}
+    if dirs_to_scan:
+        states_by_mailbox: dict[str, tuple[str, Path, list[str]]] = {}
+        for (rel_mailbox, state), entry in dirs_to_scan.items():
+            if rel_mailbox not in states_by_mailbox:
+                states_by_mailbox[rel_mailbox] = (entry.kind, entry.mailbox, [])
+            states_by_mailbox[rel_mailbox][2].append(state)
+
+        for rel_mailbox, (kind, mailbox, states) in states_by_mailbox.items():
+            on_disk_by_state: dict[str, dict[str, Path]] = {state: {} for state in states}
+            for record in iter_records(mailbox, states=tuple(states)):
+                relative = str(record.path.relative_to(paths.root))
+                on_disk_by_state[record.state][relative] = record.path
+
+            for state in states:
+                existing_for_dir = existing_by_dir[(rel_mailbox, state)]
+                on_disk_for_dir = on_disk_by_state[state]
+                for file_path in existing_for_dir.keys() - on_disk_for_dir.keys():
+                    removed_ids.append(existing_for_dir[file_path])
+                for file_path in on_disk_for_dir.keys() - existing_for_dir.keys():
+                    to_insert[file_path] = (kind, mailbox, state, on_disk_for_dir[file_path])
+
     for start in range(0, len(removed_ids), 500):
-        chunk = removed_ids[start:start + 500]
+        chunk = removed_ids[start : start + 500]
         marks = ",".join("?" * len(chunk))
         for row in conn.execute(f"select session_id from messages where id in ({marks})", chunk):
             if row["session_id"]:
@@ -303,8 +459,8 @@ def _update_into(conn: sqlite3.Connection, root: str | Path) -> IndexResult:
             pass
         conn.execute(f"delete from messages where id in ({marks})", chunk)
 
-    for relative in sorted(on_disk.keys() - existing.keys()):
-        kind, mailbox, state, path = on_disk[relative]
+    for relative in sorted(to_insert.keys()):
+        kind, mailbox, state, path = to_insert[relative]
         rowid, _message_id, malformed = _insert_record(
             conn=conn,
             root=paths.root,
@@ -319,6 +475,30 @@ def _update_into(conn: sqlite3.Connection, root: str | Path) -> IndexResult:
         row = conn.execute("select session_id from messages where id = ?", (rowid,)).fetchone()
         if row and row["session_id"]:
             affected_sessions.add(row["session_id"])
+
+    if removed_watermark_keys:
+        conn.executemany(
+            "delete from mailbox_watermarks where mailbox_path = ? and state = ?",
+            sorted(removed_watermark_keys),
+        )
+    if dirs_to_scan:
+        conn.executemany(
+            """
+            insert or replace into mailbox_watermarks(
+              mailbox_path, state, mtime_ns, ctime_ns, scanned_at_ns
+            ) values (?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    entry.mailbox_path,
+                    entry.state,
+                    entry.mtime_ns,
+                    entry.ctime_ns,
+                    scan_start_ns,
+                )
+                for entry in dirs_to_scan.values()
+            ],
+        )
 
     if affected_sessions:
         index_session_summaries(conn, only_sessions=affected_sessions)
@@ -352,21 +532,36 @@ def _rebuild_index_locked(paths: RootPaths) -> IndexResult:
         f"{paths.index_path.name}.{os.getpid()}.{time.time_ns()}.tmp"
     )
     replaced = False
+    backed_up = False
     try:
-        with closing(sqlite3.connect(temp_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)) as conn:
-            conn.row_factory = sqlite3.Row
-            conn.execute(f"pragma busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
-            conn.execute("pragma foreign_keys = on")
+        with closing(connect_index_path(temp_path, enable_wal=False)) as conn:
             initialize_schema(conn)
             result = _index_into(conn, paths.root)
             conn.commit()
             _carry_forward_semantic_embeddings(conn, paths.index_path)
-        os.replace(temp_path, paths.index_path)
-        replaced = True
+            if paths.index_path.is_file() and paths.index_path.stat().st_size > 0:
+                try:
+                    with closing(connect_index(paths.root)) as live_conn:
+                        check = live_conn.execute("pragma quick_check(1)").fetchone()
+                        if check is not None and check[0] == "ok":
+                            _backup_database(conn, live_conn)
+                            backed_up = True
+                except sqlite3.DatabaseError as exc:
+                    if _is_lock_error(exc):
+                        raise
+                    # Corrupt or unreadable live DB: fall through to sidecar cleanup + replace.
+        if not backed_up:
+            _unlink_sqlite_sidecars(paths.index_path)
+            os.replace(temp_path, paths.index_path)
+            replaced = True
+            _unlink_sqlite_sidecars(paths.index_path)
+            with closing(connect_index(paths.root)):
+                pass
         return result
     finally:
         if not replaced and temp_path.exists():
             temp_path.unlink()
+        _unlink_sqlite_sidecars(temp_path)
 
 
 def _carry_forward_semantic_embeddings(conn: sqlite3.Connection, previous_index: Path) -> None:
@@ -375,7 +570,7 @@ def _carry_forward_semantic_embeddings(conn: sqlite3.Connection, previous_index:
     # query. Embeddings are content-addressed by (source_id, model,
     # text_sha256), so rows whose document text is unchanged stay valid; the
     # join drops rows for documents that no longer exist.
-    if not previous_index.exists():
+    if not previous_index.is_file() or previous_index.stat().st_size == 0:
         return
     try:
         conn.execute("attach database ? as previous", (str(previous_index),))
@@ -402,6 +597,8 @@ def _carry_forward_semantic_embeddings(conn: sqlite3.Connection, previous_index:
 
 
 def _index_into(conn: sqlite3.Connection, root: str | Path) -> IndexResult:
+    _ensure_rowid_indexes(conn)
+    conn.execute("delete from mailbox_watermarks")
     conn.execute("delete from memory_terms")
     conn.execute("delete from memory_passages")
     conn.execute("delete from memory_documents")
@@ -414,9 +611,19 @@ def _index_into(conn: sqlite3.Connection, root: str | Path) -> IndexResult:
         pass
 
     paths = paths_for(root)
+    scan_start_ns = time.time_ns()
     result = IndexResult()
     seen: dict[str, list[str]] = defaultdict(list)
-    for kind, mailbox in discover_mailboxes(root):
+    watermarks: list[tuple[str, str, int, int, int]] = []
+    for kind, mailbox in discover_mailboxes(paths.root):
+        rel_mailbox = str(mailbox.relative_to(paths.root))
+        for state in ("new", "cur"):
+            state_dir = mailbox / state
+            try:
+                st = state_dir.stat()
+            except OSError:
+                continue
+            watermarks.append((rel_mailbox, state, st.st_mtime_ns, st.st_ctime_ns, scan_start_ns))
         for record in iter_records(mailbox):
             rowid, message_id, malformed = _insert_record(
                 conn=conn,
@@ -431,6 +638,16 @@ def _index_into(conn: sqlite3.Connection, root: str | Path) -> IndexResult:
                 result.malformed += 1
             if message_id:
                 seen[message_id].append(str(record.path.relative_to(paths.root)))
+
+    if watermarks:
+        conn.executemany(
+            """
+            insert or replace into mailbox_watermarks(
+              mailbox_path, state, mtime_ns, ctime_ns, scanned_at_ns
+            ) values (?, ?, ?, ?, ?)
+            """,
+            watermarks,
+        )
 
     index_session_summaries(conn)
     result.duplicates = {mid: files for mid, files in seen.items() if len(files) > 1}

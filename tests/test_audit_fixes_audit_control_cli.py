@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from unittest import mock
 
-from agentdir import audit, claims, cli, control, rendering, review
+from agentdir import audit, claims, cli, control, rendering, review, sessions
 from agentdir.events import emit_event
 from agentdir.store import AgentDirError, AgentDirStateError, init_root
 
@@ -776,8 +776,12 @@ def test_finish_work_runs_doctor_outside_store_locks(tmp_path: Path) -> None:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
             return False
 
+    work_start_key = control.work_start_lock_key(store, session_id=session_id)
+    pointer_key = sessions.session_pointer_lock_key(store, session_id=session_id)
+    session_key = f"session:{session_id}"
+
     def observed_doctor(root: str | Path):
-        for key in ("work-start", "active-session-pointer", f"session:{session_id}"):
+        for key in (work_start_key, pointer_key, session_key):
             observed_blocked[key] = probe_lock(key)
         return real_doctor(root)
 
@@ -786,9 +790,76 @@ def test_finish_work_runs_doctor_outside_store_locks(tmp_path: Path) -> None:
 
     assert finished["ended_session"]["session_id"] == session_id
     assert observed_blocked == {
-        "work-start": False,
-        "active-session-pointer": False,
-        f"session:{session_id}": False,
+        work_start_key: False,
+        pointer_key: False,
+        session_key: False,
+    }
+
+
+def test_start_work_runs_index_and_context_pack_outside_store_locks(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path / "repo", commit=True)
+    prior = tmp_path / "prior.txt"
+    prior.write_text("checkout redirect unlocked build marker", encoding="utf-8")
+    run_cli("session", "start", "--id", "prior-unlocked", cwd=repo)
+    run_cli("emit", "--type", "agent.message", "--body", str(prior), cwd=repo)
+    run_cli("session", "end", "--summary", str(prior), cwd=repo)
+    started = json.loads(
+        run_cli("work", "start", "baseline session", "--no-context", "--json", cwd=repo).stdout
+    )
+    session_id = started["session"]["session_id"]
+    store = repo / ".agentdir"
+
+    work_start_key = control.work_start_lock_key(store, session_id=session_id)
+    pointer_key = sessions.session_pointer_lock_key(store, session_id=session_id)
+    session_key = f"session:{session_id}"
+    observed: dict[str, dict[str, bool]] = {}
+    real_update_index = control.update_index
+    real_build_context_pack = control.build_context_pack
+
+    def probe_lock(key: str) -> bool:
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+        lock_path = store / "state" / f".lifecycle-{digest}.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a+", encoding="utf-8") as handle:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            return False
+
+    def observed_update_index(root: str | Path):
+        observed["update_index"] = {
+            key: probe_lock(key) for key in (work_start_key, pointer_key, session_key)
+        }
+        return real_update_index(root)
+
+    def observed_build_context_pack(*args, **kwargs):
+        observed["build_context_pack"] = {
+            key: probe_lock(key) for key in (work_start_key, pointer_key, session_key)
+        }
+        return real_build_context_pack(*args, **kwargs)
+
+    with (
+        mock.patch.object(control, "update_index", side_effect=observed_update_index),
+        mock.patch.object(control, "build_context_pack", side_effect=observed_build_context_pack),
+    ):
+        result = control.start_work(
+            store,
+            "checkout redirect unlocked build marker",
+            emit_context=True,
+        )
+
+    assert result["session"]["session_id"] == session_id
+    assert result["context"]["memory_hits"] >= 1
+    expected_unheld = {
+        work_start_key: False,
+        pointer_key: False,
+        session_key: False,
+    }
+    assert observed == {
+        "update_index": expected_unheld,
+        "build_context_pack": expected_unheld,
     }
 
 

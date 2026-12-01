@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,6 +24,76 @@ CANNOT_EXECUTE_EXIT_CODE = 126
 COMMAND_NOT_FOUND_EXIT_CODE = 127
 _TERMINATE_GRACE_SECONDS = 0.2
 _TIMEOUT_JOIN_SECONDS = 1.0
+
+SCRUBBED_ENV_EXACT_NAMES: frozenset[str] = frozenset(
+    {
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_SECURITY_TOKEN",
+        "DATABASE_URL",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "JEV_API_KEY",
+        "PGPASSWORD",
+        "TYPESAFE_API_KEY",
+    }
+)
+
+SCRUBBED_ENV_PREFIXES: tuple[str, ...] = (
+    "OPENAI_",
+    "ANTHROPIC_",
+)
+
+SCRUBBED_ENV_SUFFIXES: tuple[str, ...] = (
+    "API_KEY",
+    "APIKEY",
+    "TOKEN",
+    "SECRET",
+    "SECRET_KEY",
+    "ACCESS_KEY",
+    "ACCESS_KEY_ID",
+    "PASSWORD",
+    "PASSWD",
+    "PASSPHRASE",
+    "PRIVATE_KEY",
+    "CREDENTIAL",
+    "CREDENTIALS",
+    "AUTH_HEADER",
+    "AUTHORIZATION",
+)
+
+
+def _is_sensitive_env_key(name: str) -> bool:
+    upper = name.strip().upper()
+    if not upper or upper.startswith("AGENTDIR_"):
+        return False
+    if upper in SCRUBBED_ENV_EXACT_NAMES:
+        return True
+    if upper.startswith(SCRUBBED_ENV_PREFIXES):
+        return True
+    return any(
+        upper == suffix or upper.endswith(f"_{suffix}")
+        for suffix in SCRUBBED_ENV_SUFFIXES
+    )
+
+
+def scrub_sensitive_env(
+    env: Mapping[str, str],
+) -> tuple[dict[str, str], tuple[str, ...]]:
+    """Return a copy of *env* with secret-like variables removed and their sorted names.
+
+    The input mapping is never mutated, and only variable names (never values)
+    are returned.
+    """
+    cleaned: dict[str, str] = {}
+    scrubbed: list[str] = []
+    for key, value in env.items():
+        if _is_sensitive_env_key(key):
+            scrubbed.append(key)
+        else:
+            cleaned[key] = value
+    return cleaned, tuple(sorted(scrubbed))
 
 
 @dataclass
@@ -43,6 +114,7 @@ class RunToolResult:
     timed_out: bool = False
     event_path: str | None = None
     stderr_needs_newline: bool = False
+    scrubbed_env_keys: tuple[str, ...] = ()
 
 
 def _append_limited(capture: CapturedText, chunk: str, max_bytes: int) -> None:
@@ -150,6 +222,7 @@ def run_tool(
     max_capture_bytes: int = DEFAULT_MAX_CAPTURE_BYTES,
     redact: bool = True,
     timeout: float | None = None,
+    scrub_env: bool = False,
 ) -> RunToolResult:
     if not argv:
         raise AgentDirError("argv is required")
@@ -169,12 +242,24 @@ def run_tool(
     head = git_head(cwd_path)
     workspace = workspace_name(cwd_path)
 
-    call_headers: dict[str, str] | None = None
+    env = os.environ.copy()
+    scrubbed_env_keys: tuple[str, ...] = ()
+    if scrub_env:
+        env, scrubbed_env_keys = scrub_sensitive_env(env)
+    env["AGENTDIR_SESSION"] = session.session_id
+
+    scrub_headers: dict[str, str] = {}
+    if scrub_env:
+        scrub_headers["X-AgentDir-Env-Scrubbed"] = str(len(scrubbed_env_keys))
+        if scrubbed_env_keys:
+            scrub_headers["X-AgentDir-Env-Scrubbed-Keys"] = ",".join(scrubbed_env_keys)
+
+    call_headers: dict[str, str] = {}
     if redact and argv_redactions:
-        call_headers = {
-            "X-AgentDir-Redactions": str(argv_redactions),
-            **({"X-AgentDir-Redaction-Labels": ",".join(argv_labels)} if argv_labels else {}),
-        }
+        call_headers["X-AgentDir-Redactions"] = str(argv_redactions)
+        if argv_labels:
+            call_headers["X-AgentDir-Redaction-Labels"] = ",".join(argv_labels)
+    call_headers.update(scrub_headers)
 
     emit_event(
         root,
@@ -193,14 +278,12 @@ def run_tool(
         workspace=workspace,
         git_head=head,
         tool=tool,
-        extra_headers=call_headers,
+        extra_headers=call_headers or None,
         redact=redact,
     )
 
     stdout_capture = CapturedText()
     stderr_capture = CapturedText()
-    env = os.environ.copy()
-    env["AGENTDIR_SESSION"] = session.session_id
     popen_kwargs: dict[str, Any] = {
         "cwd": cwd_path,
         "env": env,
@@ -237,7 +320,7 @@ def run_tool(
             git_head=head,
             tool=tool,
             tool_exit_code=spawn_exit,
-            extra_headers=call_headers,
+            extra_headers=call_headers or None,
             redact=redact,
         )
         return RunToolResult(
@@ -246,6 +329,7 @@ def run_tool(
             tool=tool,
             duration_ms=0,
             event_path=str(delivered.path),
+            scrubbed_env_keys=scrubbed_env_keys,
         )
 
     assert process.stdout is not None
@@ -355,6 +439,7 @@ def run_tool(
             ),
             **({"X-AgentDir-Truncated": ",".join(truncated_streams)} if truncated_streams else {}),
             **({"X-AgentDir-Timed-Out": "true"} if timed_out else {}),
+            **scrub_headers,
         },
         redact=redact,
     )
@@ -369,4 +454,5 @@ def run_tool(
         stderr_needs_newline=(
             stderr_capture.had_output and not stderr_capture.ended_with_newline
         ),
+        scrubbed_env_keys=scrubbed_env_keys,
     )

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -7,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -858,3 +861,246 @@ def test_git_module_removes_dead_helper_and_preserves_status_leading_space(tmp_p
         out = git_module.git_output(["status", "--short"], repo)
     assert out == " M file\ufffd.txt"
     assert recorded_kwargs.get("errors") == "replace"
+
+
+def _wait_until(predicate, *, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return bool(predicate())
+
+
+def test_hook_script_async_detached_by_default_and_cleans_stdin_after_record(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    store = repo / ".agentdir"
+    hooks_dir = repo / ".git" / "hooks"
+    original_stdin_log = repo / "original-stdin.txt"
+    original = hooks_dir / "pre-push"
+    original.write_text(
+        f"#!/bin/sh\ncat > '{original_stdin_log}'\nexit 7\n",
+        encoding="utf-8",
+    )
+    original.chmod(0o755)
+    install_hooks(store, cwd=repo, hooks=["pre-push"])
+
+    hook_tmp = tmp_path / "hook-tmp"
+    hook_tmp.mkdir()
+    started_flag = tmp_path / "started"
+    release_flag = tmp_path / "release"
+    done_file = tmp_path / "done.json"
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "agentdir"
+    stub.write_text(
+        f"""#!{sys.executable}
+import json, sys, time
+from pathlib import Path
+
+Path({str(started_flag)!r}).write_text("started", encoding="utf-8")
+release = Path({str(release_flag)!r})
+deadline = time.monotonic() + 5.0
+while not release.exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+
+args = sys.argv[1:]
+stdin_idx = args.index("--stdin-file") + 1
+stdin_path = Path(args[stdin_idx])
+payload = {{
+    "args": args,
+    "stdin_exists": stdin_path.is_file(),
+    "stdin_text": stdin_path.read_text(encoding="utf-8") if stdin_path.is_file() else None,
+}}
+Path({str(done_file)!r}).write_text(json.dumps(payload), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+
+    env = _clean_git_env()
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+    env["TMPDIR"] = str(hook_tmp)
+    env.pop("AGENTDIR_HOOK_SYNC", None)
+
+    stdin_payload = "refs/heads/main 1111 refs/heads/main 2222\n"
+    # Because `release_flag` does not exist yet, returning cleanly within timeout proves
+    # the hook detached and closed stdio without blocking on `agentdir hooks record`.
+    result = subprocess.run(
+        [str(hooks_dir / "pre-push"), "origin", "https://example.invalid/repo.git"],
+        cwd=repo,
+        env=env,
+        input=stdin_payload,
+        text=True,
+        capture_output=True,
+        timeout=3.0,
+    )
+    assert result.returncode == 7
+    assert original_stdin_log.read_text(encoding="utf-8") == stdin_payload
+    assert _wait_until(started_flag.exists), "background hook recorder did not start"
+    assert not done_file.exists(), "background recorder finished before release gate"
+    assert len(list(hook_tmp.glob("agentdir-hook.*"))) == 1
+
+    release_flag.write_text("go", encoding="utf-8")
+    assert _wait_until(done_file.exists), "background hook recorder did not finish"
+    recorded = json.loads(done_file.read_text(encoding="utf-8"))
+    assert recorded["stdin_exists"] is True
+    assert recorded["stdin_text"] == stdin_payload
+    assert "--original-exit-code" in recorded["args"]
+    idx = recorded["args"].index("--original-exit-code")
+    assert recorded["args"][idx + 1] == "7"
+    assert _wait_until(lambda: not list(hook_tmp.glob("agentdir-hook.*"))), (
+        f"leaked temp files: {list(hook_tmp.glob('agentdir-hook.*'))}"
+    )
+
+
+def test_hook_script_sync_mode_and_missing_binary_cleanup(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    store = repo / ".agentdir"
+    hooks_dir = repo / ".git" / "hooks"
+    original = hooks_dir / "pre-commit"
+    original.write_text("#!/bin/sh\nexit 5\n", encoding="utf-8")
+    original.chmod(0o755)
+    install_hooks(store, cwd=repo, hooks=["pre-commit"])
+
+    hook_tmp = tmp_path / "hook-tmp"
+    hook_tmp.mkdir()
+    done_file = tmp_path / "sync-done.json"
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "agentdir"
+    stub.write_text(
+        f"""#!{sys.executable}
+import json, sys, time
+from pathlib import Path
+
+time.sleep(0.1)
+args = sys.argv[1:]
+stdin_path = Path(args[args.index("--stdin-file") + 1])
+Path({str(done_file)!r}).write_text(
+    json.dumps({{"args": args, "stdin": stdin_path.read_text(encoding="utf-8")}}),
+    encoding="utf-8",
+)
+""",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+
+    env = _clean_git_env()
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+    env["TMPDIR"] = str(hook_tmp)
+    env["AGENTDIR_HOOK_SYNC"] = "1"
+
+    result = subprocess.run(
+        [str(hooks_dir / "pre-commit")],
+        cwd=repo,
+        env=env,
+        input="sync-stdin\n",
+        text=True,
+        capture_output=True,
+        timeout=5.0,
+    )
+    assert result.returncode == 5
+    # Under AGENTDIR_HOOK_SYNC=1, recording and temp-file cleanup complete before the hook exits.
+    assert done_file.is_file()
+    assert json.loads(done_file.read_text(encoding="utf-8"))["stdin"] == "sync-stdin\n"
+    assert list(hook_tmp.glob("agentdir-hook.*")) == []
+
+    # When agentdir is absent from PATH, the hook still preserves exit status and cleans stdin_file.
+    no_agentdir_env = {
+        "PATH": "/usr/bin:/bin",
+        "TMPDIR": str(hook_tmp),
+    }
+    no_bin = subprocess.run(
+        [str(hooks_dir / "pre-commit")],
+        cwd=repo,
+        env=no_agentdir_env,
+        input="ignored\n",
+        text=True,
+        capture_output=True,
+        timeout=5.0,
+    )
+    assert no_bin.returncode == 5
+    assert list(hook_tmp.glob("agentdir-hook.*")) == []
+
+
+def test_record_hook_event_holds_pointer_lock_across_ephemeral_session_and_probes_git_unlocked(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    store = repo / ".agentdir"
+    init_root(store)
+    stdin_file = tmp_path / "hook-stdin.txt"
+    stdin_file.write_text("refs/heads/main 1234\n", encoding="utf-8")
+
+    real_lock = hooks_module.session_pointer_lock
+    real_branch = hooks_module.git_branch
+    real_head = hooks_module.git_head
+    real_status = hooks_module.git_status_short
+    real_read = hooks_module._read_current_session_for_cwd
+    real_start = hooks_module.start_session
+    real_emit = hooks_module.emit_event
+    real_end = hooks_module.end_session
+
+    lock_depth = 0
+    acquisitions = 0
+    seen_cwds: list[object] = []
+    events: list[tuple[str, int]] = []
+
+    @contextlib.contextmanager
+    def tracked_lock(root, *, cwd=None):
+        nonlocal lock_depth, acquisitions
+        acquisitions += 1
+        seen_cwds.append(cwd)
+        lock_cm = (
+            real_lock(root, cwd=cwd)
+            if hooks_module._accepts_keyword(real_lock, "cwd")
+            else real_lock(root)
+        )
+        with lock_cm:
+            lock_depth += 1
+            try:
+                yield
+            finally:
+                lock_depth -= 1
+
+    def wrap(name, fn):
+        @functools.wraps(fn)
+        def inner(*args, **kwargs):
+            events.append((name, lock_depth))
+            return fn(*args, **kwargs)
+        return inner
+
+    with (
+        patch.object(hooks_module, "session_pointer_lock", tracked_lock),
+        patch.object(hooks_module, "git_branch", wrap("git_branch", real_branch)),
+        patch.object(hooks_module, "git_head", wrap("git_head", real_head)),
+        patch.object(hooks_module, "git_status_short", wrap("git_status_short", real_status)),
+        patch.object(hooks_module, "_read_current_session_for_cwd", wrap("read_current_session", real_read)),
+        patch.object(hooks_module, "start_session", wrap("start_session", real_start)),
+        patch.object(hooks_module, "emit_event", wrap("emit_event", real_emit)),
+        patch.object(hooks_module, "end_session", wrap("end_session", real_end)),
+    ):
+        record_hook_event(
+            store,
+            hook="post-commit",
+            original_exit_code=0,
+            stdin_file=stdin_file,
+            cwd=repo,
+        )
+
+    assert acquisitions == 1
+    assert lock_depth == 0
+    assert seen_cwds == [repo]
+    assert events == [
+        ("git_branch", 0),
+        ("git_head", 0),
+        ("git_status_short", 0),
+        ("read_current_session", 1),
+        ("start_session", 1),
+        ("emit_event", 1),
+        ("end_session", 1),
+    ]
+    assert read_current_session(store) is None

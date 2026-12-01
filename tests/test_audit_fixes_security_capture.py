@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from agentdir import jev, secrets
 from agentdir.actors import send_message
-from agentdir.capture import run_tool
+from agentdir.capture import run_tool, scrub_sensitive_env
 from agentdir.envelope import envelope_bytes, parse_envelope
 from agentdir.events import emit_event
 from agentdir.index import rebuild_index
@@ -644,3 +644,184 @@ def test_capture_permission_error_is_directory_and_signal_exit_codes(tmp_path: P
             cwd=tmp_path,
         )
         assert sigterm_res.exit_code == 128 + signal.SIGTERM
+
+
+def test_scrub_sensitive_env_strips_secret_patterns_and_preserves_runtime_vars() -> None:
+    original = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/tmp/home",
+        "USER": "dev",
+        "TERM": "xterm-256color",
+        "SHELL": "/bin/bash",
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "TMPDIR": "/tmp",
+        "VIRTUAL_ENV": "/tmp/venv",
+        "PYTHONPATH": "/tmp/src",
+        "AGENTDIR_SESSION": "sess-1",
+        "AGENTDIR_ROOT": "/tmp/.agentdir",
+        "XDG_CONFIG_HOME": "/tmp/.config",
+        "SSH_AUTH_SOCK": "/tmp/ssh-agent.sock",
+        "XAUTHORITY": "/tmp/.Xauthority",
+        "GIT_AUTHOR_NAME": "Dev User",
+        "TOKENIZERS_PARALLELISM": "false",
+        "AWS_REGION": "us-east-1",
+        "PUBLIC_KEY": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5",
+        # Sensitive variables that must be stripped:
+        "AWS_ACCESS_KEY_ID": "AKIAIOSFODNN7EXAMPLE",
+        "AWS_SECRET_ACCESS_KEY": "aws-secret-value-1234567890",
+        "AWS_SESSION_TOKEN": "aws-session-token-1234567890",
+        "GITHUB_TOKEN": "ghp_1234567890abcdefghij1234",
+        "GH_TOKEN": "gho_1234567890abcdefghij1234",
+        "OPENAI_API_KEY": "sk-proj-1234567890abcdefghij",
+        "OPENAI_ORG_ID": "org-1234567890",
+        "ANTHROPIC_API_KEY": "sk-ant-1234567890abcdefghij",
+        "ANTHROPIC_BASE_URL": "https://example.invalid",
+        "TYPESAFE_API_KEY": "ts-secret-1234567890",
+        "JEV_API_KEY": "jev-secret-1234567890",
+        "DATABASE_URL": "postgres://user:pass@localhost/app",
+        "PGPASSWORD": "pg-secret-password",
+        "CUSTOM_API_KEY": "custom-key-1234567890",
+        "APP_SECRET": "app-secret-1234567890",
+        "DB_PASSWORD": "db-password-1234567890",
+        "ADMIN_PASSWD": "admin-passwd-1234567890",
+        "SIGNING_PRIVATE_KEY": "pem-data-here",
+        "SERVICE_CREDENTIAL": "cred-1234567890",
+        "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/gcp.json",
+        "API_AUTH_HEADER": "Bearer xyz",
+        "github_token": "ghp_lowercase1234567890abcd",
+        "TOKEN": "bare-token-1234567890",
+    }
+    snapshot = dict(original)
+
+    cleaned, scrubbed = scrub_sensitive_env(original)
+
+    assert original == snapshot
+    expected_kept = {
+        "PATH",
+        "HOME",
+        "USER",
+        "TERM",
+        "SHELL",
+        "LANG",
+        "LC_ALL",
+        "TMPDIR",
+        "VIRTUAL_ENV",
+        "PYTHONPATH",
+        "AGENTDIR_SESSION",
+        "AGENTDIR_ROOT",
+        "XDG_CONFIG_HOME",
+        "SSH_AUTH_SOCK",
+        "XAUTHORITY",
+        "GIT_AUTHOR_NAME",
+        "TOKENIZERS_PARALLELISM",
+        "AWS_REGION",
+        "PUBLIC_KEY",
+    }
+    assert set(cleaned) == expected_kept
+    assert set(scrubbed) == set(original) - expected_kept
+    assert scrubbed == tuple(sorted(scrubbed))
+
+
+def test_capture_scrub_env_opt_in_child_isolation_and_event_headers(tmp_path: Path) -> None:
+    root = tmp_path / "store"
+    init_root(root)
+    dump_path = tmp_path / "child-env.json"
+    dump_script = (
+        "import json, os, sys; "
+        "open(sys.argv[1], 'w', encoding='utf-8').write(json.dumps(dict(os.environ)))"
+    )
+
+    injected_secrets = {
+        "OPENAI_API_KEY": "sk-proj-scrubtest1234567890abc",
+        "ANTHROPIC_API_KEY": "sk-ant-scrubtest1234567890abc",
+        "GITHUB_TOKEN": "ghp_scrubtest1234567890abcdef",
+        "AWS_SECRET_ACCESS_KEY": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "TYPESAFE_API_KEY": "typesafe-scrubtest-secret-999",
+        "DATABASE_URL": "postgres://dbuser:supersecretpass@localhost:5432/app",
+        "MY_APP_PASSWORD": "my-app-secret-password-999",
+    }
+    injected_safe = {
+        "VIRTUAL_ENV": "/tmp/fake-venv",
+        "XDG_CONFIG_HOME": "/tmp/fake-xdg",
+        "SSH_AUTH_SOCK": "/tmp/fake-ssh.sock",
+        "AGENTDIR_SAFE_TEST_MARKER": "keep-me",
+    }
+
+    # (a) Default scrub_env=False leaves the child environment intact and emits no scrub headers.
+    with patch.dict(os.environ, {**injected_secrets, **injected_safe}, clear=False):
+        default_res = run_tool(
+            root,
+            argv=[sys.executable, "-c", dump_script, str(dump_path)],
+            session_id="s-scrub-off",
+            tool_name="envdump",
+            cwd=tmp_path,
+        )
+        default_child_env = json.loads(dump_path.read_text(encoding="utf-8"))
+
+        assert default_res.exit_code == 0
+        assert default_res.scrubbed_env_keys == ()
+        for key, value in injected_secrets.items():
+            assert default_child_env.get(key) == value
+        assert default_child_env.get("AGENTDIR_SESSION") == "s-scrub-off"
+        assert default_res.event_path is not None
+        default_parsed = parse_envelope(Path(default_res.event_path))
+        assert default_parsed.header("X-AgentDir-Env-Scrubbed") is None
+        assert default_parsed.header("X-AgentDir-Env-Scrubbed-Keys") is None
+
+        # (b) Opt-in scrub_env=True strips secret-like vars from child without mutating parent os.environ.
+        scrub_res = run_tool(
+            root,
+            argv=[sys.executable, "-c", dump_script, str(dump_path)],
+            session_id="s-scrub-on",
+            tool_name="envdump",
+            cwd=tmp_path,
+            scrub_env=True,
+        )
+        scrub_child_env = json.loads(dump_path.read_text(encoding="utf-8"))
+
+        assert scrub_res.exit_code == 0
+        for key, value in injected_secrets.items():
+            assert key not in scrub_child_env
+            assert os.environ.get(key) == value
+        for key, value in injected_safe.items():
+            assert scrub_child_env.get(key) == value
+        assert scrub_child_env.get("AGENTDIR_SESSION") == "s-scrub-on"
+        assert "PATH" in scrub_child_env
+
+        # (c) Event headers on both tool.call and tool.result record scrubbing metadata without leaking values.
+        assert set(injected_secrets).issubset(set(scrub_res.scrubbed_env_keys))
+        session_envelopes = [
+            parse_envelope(path)
+            for path in sorted((session_mailbox(root, "s-scrub-on") / "new").iterdir())
+        ]
+        by_type = {env.header("X-AgentDir-Event-Type"): env for env in session_envelopes}
+        assert {"tool.call", "tool.result"}.issubset(by_type)
+        for event_type in ("tool.call", "tool.result"):
+            parsed = by_type[event_type]
+            assert parsed.header("X-AgentDir-Env-Scrubbed") == str(len(scrub_res.scrubbed_env_keys))
+            recorded_keys = set((parsed.header("X-AgentDir-Env-Scrubbed-Keys") or "").split(","))
+            assert recorded_keys == set(scrub_res.scrubbed_env_keys)
+            raw_text = parsed.raw.decode("utf-8", errors="replace")
+            for secret_value in injected_secrets.values():
+                assert secret_value not in raw_text
+
+    assert secrets.scan_secret_records(root) == []
+
+    # Opt-in scrub_env=True with zero secret-like env vars still records X-AgentDir-Env-Scrubbed: 0.
+    clean_base, _ = scrub_sensitive_env(os.environ)
+    with patch.dict(os.environ, clean_base, clear=True):
+        zero_res = run_tool(
+            root,
+            argv=[sys.executable, "-c", "print('ok')"],
+            session_id="s-scrub-zero",
+            tool_name="envzero",
+            cwd=tmp_path,
+            scrub_env=True,
+        )
+    assert zero_res.exit_code == 0
+    assert zero_res.scrubbed_env_keys == ()
+    assert zero_res.event_path is not None
+    zero_parsed = parse_envelope(Path(zero_res.event_path))
+    assert zero_parsed.header("X-AgentDir-Env-Scrubbed") == "0"
+    assert zero_parsed.header("X-AgentDir-Env-Scrubbed-Keys") is None

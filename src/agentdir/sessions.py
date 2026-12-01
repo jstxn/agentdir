@@ -335,16 +335,84 @@ def read_last_session(
     return max(states, key=lambda state: state.ended_at or state.started_at)
 
 
+def _session_pointer_slug(root: str | Path, session_id: str) -> str | None:
+    """Return the canonical workspace slug recorded for session_id, if any."""
+    for current in [*_scoped_session_paths(root), *_scoped_last_session_paths(root)]:
+        slug = current.parent.name
+        if not slug.startswith("checkout-"):
+            continue
+        try:
+            payload = json.loads(current.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if payload.get("session_id") == session_id:
+            return slug
+    return None
+
+
+def workspace_lock_scope(
+    root: str | Path,
+    *,
+    cwd: str | Path | None = None,
+    session_id: str | None = None,
+) -> str:
+    """Return the canonical workspace lock scope for active-session transitions.
+
+    Checkouts that own the store (including linked git worktrees) and
+    user/machine stores lock by their canonical workspace slug so parallel
+    worktrees do not block each other. Callers targeting a project store via
+    ``--root`` from outside any owning checkout resolve to the target session's
+    workspace slug when unambiguous, falling back to the main checkout owner
+    (or ``"store"`` when multiple checkouts are simultaneously active).
+    """
+    if cwd is not None:
+        return _canonical_workspace_slug(root, session_workspace_cwd(root, cwd))
+    if session_id is not None:
+        slug = _session_pointer_slug(root, session_id)
+        if slug is not None:
+            return slug
+    if _cwd_owns_store(root) or _project_store_owner(root) is None:
+        return _canonical_workspace_slug(root)
+    active = _active_scoped_session_paths(root)
+    if len(active) == 1:
+        only_path = next(iter(active.values()))
+        if only_path.parent.name.startswith("checkout-"):
+            return only_path.parent.name
+    if len(active) > 1:
+        return "store"
+    owner = _project_store_owner(root)
+    if owner is not None:
+        return _canonical_workspace_slug(root, owner)
+    return "store"
+
+
+def session_pointer_lock_key(
+    root: str | Path,
+    *,
+    cwd: str | Path | None = None,
+    session_id: str | None = None,
+    scope: str | None = None,
+) -> str:
+    resolved_scope = scope or workspace_lock_scope(root, cwd=cwd, session_id=session_id)
+    return f"active-session-pointer:{resolved_scope}"
+
+
 def write_session_state(
     root: str | Path,
     state: SessionState,
     *,
     cwd: str | Path | None = None,
+    _lock_scope: str | None = None,
 ) -> None:
-    with session_pointer_lock(root):
+    session_cwd = cwd or session_git_cwd(root, state) or session_workspace_cwd(root)
+    lock_cm = (
+        session_pointer_lock(root, scope=_lock_scope)
+        if _lock_scope is not None
+        else session_pointer_lock(root, cwd=session_cwd)
+    )
+    with lock_cm:
         init_root(root)
         payload = json.dumps(asdict(state), indent=2) + "\n"
-        session_cwd = cwd or session_git_cwd(root, state) or session_workspace_cwd(root)
         paths = {
             scoped_current_session_path(root, session_cwd),
             _legacy_scoped_current_session_path(root, session_cwd),
@@ -358,9 +426,19 @@ def write_session_state(
         atomic_write_text(_legacy_current_session_path(root), payload)
 
 
-def session_pointer_lock(root: str | Path):
-    """Serialize mutations of the active-session pointers for this store."""
-    return lifecycle_lock(root, "active-session-pointer")
+def session_pointer_lock(
+    root: str | Path,
+    *,
+    cwd: str | Path | None = None,
+    session_id: str | None = None,
+    scope: str | None = None,
+    timeout: float | None = None,
+):
+    """Serialize mutations of the active-session pointers for one workspace."""
+    key = session_pointer_lock_key(root, cwd=cwd, session_id=session_id, scope=scope)
+    if timeout is None:
+        return lifecycle_lock(root, key)
+    return lifecycle_lock(root, key, timeout=timeout)
 
 
 def read_current_session(root: str | Path) -> SessionState | None:
@@ -401,6 +479,9 @@ def require_current_session(root: str | Path) -> SessionState:
     return state
 
 
+_MAX_LOCK_SCOPE_RETRIES = 3
+
+
 def ensure_session(
     root: str | Path,
     session_id: str | None = None,
@@ -408,30 +489,82 @@ def ensure_session(
     title: str | None = None,
     actor: str = "agent",
     emit_started: bool = True,
+    _lock_scope: str | None = None,
 ) -> SessionState:
-    with session_pointer_lock(root):
-        if session_id:
+    if _lock_scope is not None:
+        with session_pointer_lock(root, scope=_lock_scope):
             current = read_current_session(root)
-            if current and current.session_id == session_id and current.status == "active":
+            if session_id:
+                if current and current.session_id == session_id and current.status == "active":
+                    return current
+                return start_session(
+                    root,
+                    session_id=session_id,
+                    title=title,
+                    actor=actor,
+                    cwd=session_workspace_cwd(root),
+                    emit_started=emit_started,
+                )
+            if current and current.status == "active":
                 return current
             return start_session(
                 root,
-                session_id=session_id,
-                title=title,
+                title=title or "AgentDir auto session",
                 actor=actor,
                 cwd=session_workspace_cwd(root),
                 emit_started=emit_started,
             )
-        current = read_current_session(root)
-        if current and current.status == "active":
-            return current
+
+    scope = workspace_lock_scope(root)
+    start_outside_scope = False
+    for _ in range(_MAX_LOCK_SCOPE_RETRIES):
+        with session_pointer_lock(root, scope=scope):
+            current = read_current_session(root)
+            if current and current.status == "active":
+                actual_scope = workspace_lock_scope(root, session_id=current.session_id)
+                if actual_scope != scope:
+                    scope = actual_scope
+                    continue
+                if not session_id or current.session_id == session_id:
+                    return current
+                target_cwd = session_workspace_cwd(root)
+                target_scope = workspace_lock_scope(root, cwd=target_cwd)
+                if target_scope == scope:
+                    return start_session(
+                        root,
+                        session_id=session_id,
+                        title=title,
+                        actor=actor,
+                        cwd=target_cwd,
+                        emit_started=emit_started,
+                    )
+                start_outside_scope = True
+                break
+            target_cwd = session_workspace_cwd(root)
+            target_scope = workspace_lock_scope(root, cwd=target_cwd)
+            if target_scope != scope:
+                scope = target_scope
+                continue
+            return start_session(
+                root,
+                session_id=session_id,
+                title=title if session_id else (title or "AgentDir auto session"),
+                actor=actor,
+                cwd=target_cwd,
+                emit_started=emit_started,
+            )
+    if start_outside_scope:
         return start_session(
             root,
-            title=title or "AgentDir auto session",
+            session_id=session_id,
+            title=title,
             actor=actor,
             cwd=session_workspace_cwd(root),
             emit_started=emit_started,
         )
+    raise AgentDirStateError(
+        "Active session workspace changed repeatedly while ensuring session; retry the command"
+    )
 
 
 def start_session(
@@ -444,14 +577,15 @@ def start_session(
     cwd: str | Path | None = None,
     emit_started: bool = True,
 ) -> SessionState:
-    with session_pointer_lock(root):
+    session_cwd = session_workspace_cwd(root, cwd)
+    with session_pointer_lock(root, cwd=session_cwd):
         return _start_session_locked(
             root,
             session_id=session_id,
             title=title,
             actor=actor,
             note=note,
-            cwd=cwd,
+            cwd=session_cwd,
             emit_started=emit_started,
         )
 
@@ -519,7 +653,11 @@ def _start_session_locked(
                 )
             write_session_state(root, state, cwd=session_cwd)
         except Exception:
-            _restore_session_pointers(pointer_snapshot)
+            _restore_session_pointers(
+                pointer_snapshot,
+                legacy_path=_legacy_current_session_path(root),
+                session_id=state.session_id,
+            )
             if not _session_has_delivered_events(live_session):
                 shutil.rmtree(live_session, ignore_errors=True)
             raise
@@ -541,9 +679,27 @@ def _snapshot_session_pointers(root: str | Path, session_cwd: Path) -> dict[Path
     return snapshot
 
 
-def _restore_session_pointers(snapshot: dict[Path, str | None]) -> None:
+def _restore_session_pointers(
+    snapshot: dict[Path, str | None],
+    *,
+    legacy_path: Path | None = None,
+    session_id: str | None = None,
+) -> None:
     for path, content in snapshot.items():
         try:
+            if legacy_path is not None and path == legacy_path and session_id is not None:
+                if path.is_file():
+                    try:
+                        current_payload = json.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        current_payload = None
+                    if (
+                        isinstance(current_payload, dict)
+                        and current_payload.get("session_id") != session_id
+                    ):
+                        continue
+                elif content is None:
+                    continue
             if content is None:
                 path.unlink(missing_ok=True)
             else:
@@ -571,26 +727,70 @@ def end_session(
     summary: str | None = None,
     actor: str = "agent",
     expected_session_id: str | None = None,
+    _lock_scope: str | None = None,
 ) -> SessionState:
-    with session_pointer_lock(root):
+    if _lock_scope is not None:
+        with session_pointer_lock(root, scope=_lock_scope):
+            return _end_session_under_pointer_lock(
+                root,
+                status=status,
+                summary=summary,
+                actor=actor,
+                expected_session_id=expected_session_id,
+            )
+    scope = workspace_lock_scope(root, session_id=expected_session_id)
+    for _ in range(_MAX_LOCK_SCOPE_RETRIES):
+        with session_pointer_lock(root, scope=scope):
+            target = require_current_session(root)
+            if expected_session_id and target.session_id != expected_session_id:
+                raise AgentDirStateError(
+                    f"Session {expected_session_id} is not the active session and cannot be ended"
+                )
+            actual_scope = workspace_lock_scope(root, session_id=target.session_id)
+            if actual_scope != scope:
+                scope = actual_scope
+                continue
+            return _end_session_under_pointer_lock(
+                root,
+                status=status,
+                summary=summary,
+                actor=actor,
+                expected_session_id=expected_session_id,
+                target=target,
+            )
+    raise AgentDirStateError(
+        "Active session workspace changed repeatedly while ending session; retry the command"
+    )
+
+
+def _end_session_under_pointer_lock(
+    root: str | Path,
+    *,
+    status: str,
+    summary: str | None,
+    actor: str,
+    expected_session_id: str | None,
+    target: SessionState | None = None,
+) -> SessionState:
+    if target is None:
         target = require_current_session(root)
         if expected_session_id and target.session_id != expected_session_id:
             raise AgentDirStateError(
                 f"Session {expected_session_id} is not the active session and cannot be ended"
             )
-        with lifecycle_lock(root, f"session:{target.session_id}"):
-            state = require_current_session(root)
-            if state.session_id != target.session_id:
-                raise AgentDirStateError(
-                    f"Active session changed from {target.session_id} to {state.session_id} before it could end"
-                )
-            return _end_session_locked(
-                root,
-                state=state,
-                status=status,
-                summary=summary,
-                actor=actor,
+    with lifecycle_lock(root, f"session:{target.session_id}"):
+        state = require_current_session(root)
+        if state.session_id != target.session_id:
+            raise AgentDirStateError(
+                f"Active session changed from {target.session_id} to {state.session_id} before it could end"
             )
+        return _end_session_locked(
+            root,
+            state=state,
+            status=status,
+            summary=summary,
+            actor=actor,
+        )
 
 
 def _end_session_locked(

@@ -42,10 +42,56 @@ GENERATED_FILE_MARKERS = (
 )
 GENERATED_SNIFF_LINES = 10
 
-HOOK_OWNER_SIGNATURES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    (HOOK_MANAGER_LEFTHOOK, ("lefthook",)),
-    (HOOK_MANAGER_HUSKY, ("husky",)),
-    (HOOK_MANAGER_PRE_COMMIT, ("pre-commit.com",)),
+@dataclass(frozen=True)
+class RuleGeneratorSpec:
+    name: str
+    config_dirs: tuple[str, ...] = ()
+    config_files: tuple[str, ...] = ()
+    source_rel_dir: str | None = None
+
+
+@dataclass(frozen=True)
+class HookManagerSpec:
+    name: str
+    config_dirs: tuple[str, ...] = ()
+    config_files: tuple[str, ...] = ()
+    package_names: tuple[str, ...] = ()
+    hook_signatures: tuple[str, ...] = ()
+
+
+RULE_GENERATOR_SPECS: tuple[RuleGeneratorSpec, ...] = (
+    RuleGeneratorSpec(
+        name=RULE_GENERATOR_RULESYNC,
+        config_dirs=(RULESYNC_DIR,),
+        config_files=RULESYNC_CONFIG_FILES,
+        source_rel_dir=f"{RULESYNC_DIR}/rules",
+    ),
+)
+
+HOOK_MANAGER_SPECS: tuple[HookManagerSpec, ...] = (
+    HookManagerSpec(
+        name=HOOK_MANAGER_LEFTHOOK,
+        config_files=LEFTHOOK_CONFIG_FILES,
+        package_names=(HOOK_MANAGER_LEFTHOOK,),
+        hook_signatures=("lefthook",),
+    ),
+    HookManagerSpec(
+        name=HOOK_MANAGER_HUSKY,
+        config_dirs=(".husky",),
+        package_names=(HOOK_MANAGER_HUSKY,),
+        hook_signatures=("husky",),
+    ),
+    HookManagerSpec(
+        name=HOOK_MANAGER_PRE_COMMIT,
+        config_files=PRE_COMMIT_CONFIG_FILES,
+        hook_signatures=("pre-commit.com",),
+    ),
+)
+
+HOOK_OWNER_SIGNATURES: tuple[tuple[str, tuple[str, ...]], ...] = tuple(
+    (spec.name, spec.hook_signatures)
+    for spec in HOOK_MANAGER_SPECS
+    if spec.hook_signatures
 )
 
 
@@ -67,23 +113,18 @@ def detect_rule_generators(cwd: str | Path | None = None) -> list[RuleGenerator]
     project = git_root(cwd)
     if project is None:
         return []
-    evidence: list[str] = []
-    rulesync_dir = project / RULESYNC_DIR
-    if rulesync_dir.is_dir():
-        evidence.append(str(rulesync_dir))
-    for name in RULESYNC_CONFIG_FILES:
-        candidate = project / name
-        if candidate.is_file():
-            evidence.append(str(candidate))
-    if not evidence:
-        return []
-    return [
-        RuleGenerator(
-            name=RULE_GENERATOR_RULESYNC,
-            evidence=evidence,
-            source_dir=str(rulesync_dir / "rules"),
-        )
-    ]
+    generators: list[RuleGenerator] = []
+    for spec in RULE_GENERATOR_SPECS:
+        evidence = _collect_path_evidence(project, dirs=spec.config_dirs, files=spec.config_files)
+        if evidence:
+            generators.append(
+                RuleGenerator(
+                    name=spec.name,
+                    evidence=evidence,
+                    source_dir=str(project / spec.source_rel_dir) if spec.source_rel_dir else None,
+                )
+            )
+    return generators
 
 
 def detect_hook_managers(cwd: str | Path | None = None) -> list[HookManager]:
@@ -93,27 +134,12 @@ def detect_hook_managers(cwd: str | Path | None = None) -> list[HookManager]:
     managers: list[HookManager] = []
     package_dependencies = _package_json_dependencies(project)
 
-    lefthook_evidence = [
-        str(project / name) for name in LEFTHOOK_CONFIG_FILES if (project / name).is_file()
-    ]
-    if HOOK_MANAGER_LEFTHOOK in package_dependencies:
-        lefthook_evidence.append(str(project / "package.json"))
-    if lefthook_evidence:
-        managers.append(HookManager(name=HOOK_MANAGER_LEFTHOOK, evidence=lefthook_evidence))
-
-    husky_evidence: list[str] = []
-    if (project / ".husky").is_dir():
-        husky_evidence.append(str(project / ".husky"))
-    if HOOK_MANAGER_HUSKY in package_dependencies:
-        husky_evidence.append(str(project / "package.json"))
-    if husky_evidence:
-        managers.append(HookManager(name=HOOK_MANAGER_HUSKY, evidence=husky_evidence))
-
-    pre_commit_evidence = [
-        str(project / name) for name in PRE_COMMIT_CONFIG_FILES if (project / name).is_file()
-    ]
-    if pre_commit_evidence:
-        managers.append(HookManager(name=HOOK_MANAGER_PRE_COMMIT, evidence=pre_commit_evidence))
+    for spec in HOOK_MANAGER_SPECS:
+        evidence = _collect_path_evidence(project, dirs=spec.config_dirs, files=spec.config_files)
+        if any(pkg in package_dependencies for pkg in spec.package_names):
+            evidence.append(str(project / "package.json"))
+        if evidence:
+            managers.append(HookManager(name=spec.name, evidence=evidence))
 
     hooks_path = git_output(["config", "--get", "core.hooksPath"], cwd or project)
     if hooks_path:
@@ -125,6 +151,24 @@ def detect_hook_managers(cwd: str | Path | None = None) -> list[HookManager]:
             )
         )
     return managers
+
+
+def _collect_path_evidence(
+    project: Path,
+    *,
+    dirs: tuple[str, ...] = (),
+    files: tuple[str, ...] = (),
+) -> list[str]:
+    evidence: list[str] = []
+    for rel_dir in dirs:
+        candidate = project / rel_dir
+        if candidate.is_dir():
+            evidence.append(str(candidate))
+    for rel_file in files:
+        candidate = project / rel_file
+        if candidate.is_file():
+            evidence.append(str(candidate))
+    return evidence
 
 
 def detect_environment(cwd: str | Path | None = None) -> dict[str, Any]:
