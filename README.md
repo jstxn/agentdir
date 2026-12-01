@@ -600,6 +600,50 @@ agentdir secrets redact
 agentdir secrets redact --apply
 ```
 
+## Security & Sandboxing Scope
+
+AgentDir is a cooperative local flight recorder, not an execution sandbox or a
+tamper-proof enforcement boundary.
+
+What AgentDir does:
+
+- **Redacts common secrets before persistence.** Command arguments, captured
+  output, and emitted envelope subjects, headers, and bodies are scanned and
+  redacted before writing to disk (`--no-redact` disables this per run).
+- **Bounds captured output.** `agentdir run` caps stored stdout and stderr at
+  `--max-capture-bytes` (256 KiB per stream by default) and marks partial
+  evidence in session and claim audits.
+- **Bounds runaway commands.** `agentdir run --timeout <seconds>` terminates
+  the command's process group after the deadline and records exit code `124`.
+- **Supports opt-in environment scrubbing.** `agentdir run --scrub-env` strips
+  common credential environment variables from the child process without
+  modifying the parent shell environment:
+  - Case-insensitive suffixes (bare or `*_`-prefixed): `API_KEY`, `APIKEY`,
+    `TOKEN`, `SECRET`, `SECRET_KEY`, `ACCESS_KEY`, `ACCESS_KEY_ID`,
+    `PASSWORD`, `PASSWD`, `PASSPHRASE`, `PRIVATE_KEY`, `CREDENTIAL`,
+    `CREDENTIALS`, `AUTH_HEADER`, `AUTHORIZATION`.
+  - Prefixes: `OPENAI_*`, `ANTHROPIC_*`.
+  - Exact names: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+    `AWS_SESSION_TOKEN`, `AWS_SECURITY_TOKEN`, `DATABASE_URL`, `GH_TOKEN`,
+    `GITHUB_TOKEN`, `JEV_API_KEY`, `PGPASSWORD`, `TYPESAFE_API_KEY`.
+  - Standard runtime variables (`PATH`, `HOME`, `USER`, `TERM`, `SHELL`,
+    `LANG`, `LC_*`, `TMPDIR`, `VIRTUAL_ENV`, `PYTHONPATH`, `XDG_*`,
+    `SSH_AUTH_SOCK`, and `AGENTDIR_*` including `AGENTDIR_SESSION`) are
+    preserved.
+  - Event headers record only the scrubbed count (`X-AgentDir-Env-Scrubbed`)
+    and stripped variable names (`X-AgentDir-Env-Scrubbed-Keys`), never
+    values.
+
+What AgentDir intentionally leaves to the outer environment:
+
+- **Filesystem, network, process, and privilege isolation.** Use your agent
+  harness, container, or VM to restrict what commands can read, write, execute,
+  or reach over the network.
+- **Mandatory or tamper-proof enforcement.** Wrapped commands still run as your
+  local user, and `.agentdir` stores plain files protected by local filesystem
+  permissions. AgentDir assumes cooperative agents and complements, rather than
+  replaces, sandboxing and CI checks.
+
 ## Upgrade And Rollback
 
 Upgrade an existing install and refresh current repo adoption:

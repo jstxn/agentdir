@@ -413,7 +413,7 @@ agentdir session ensure [--id <id>] [--title <title>]
 agentdir session start [--id <id>] [--title <title>]
 agentdir session current
 agentdir session end [--summary <file-or-text>]
-agentdir run [--session auto|require|create|<id>] [--name <tool>] [--timeout <seconds>] [--json] -- <command> [args...]
+agentdir run [--session auto|require|create|<id>] [--name <tool>] [--timeout <seconds>] [--scrub-env] [--json] -- <command> [args...]
 agentdir emit [--root <root>] [--scope <scope>] [--session <id>] --type <type> --body <file>
 agentdir actor create [--root <root>] [--scope <scope>] <actor-id>
 agentdir send [--root <root>] [--scope <scope>] --from <actor> --to <actor> --type <type> --body <file>
@@ -626,18 +626,36 @@ No new dependency should be added without an explicit decision record.
 
 ## 17. Security Model
 
-AgentDir security is intentionally simple and honest:
+### Security & Sandboxing Scope
+
+AgentDir is a cooperative local flight recorder, not an execution sandbox or a tamper-proof enforcement boundary.
+
+Responsibilities inside AgentDir:
 
 - local filesystem permissions protect records
 - AgentDir does not promise complete secret detection
 - `agentdir run` avoids environment capture by default
-- `agentdir run` redacts common secret-like patterns in stored command output
-- emitted envelope bodies are redacted for common secret-like patterns before persistence
+- `agentdir run` redacts common secret-like patterns in stored command arguments and output
+- `agentdir run` bounds captured stdout and stderr per stream (`--max-capture-bytes`, 256 KiB default) and marks partial captures in evidence and audits
+- `agentdir run --timeout <seconds>` terminates the wrapped command's process group after the deadline and records exit code `124`
+- `agentdir run --scrub-env` opts in to stripping common credential environment variables from the child process without mutating the parent environment:
+  - case-insensitive suffixes (bare or `*_`-prefixed): `API_KEY`, `APIKEY`, `TOKEN`, `SECRET`, `SECRET_KEY`, `ACCESS_KEY`, `ACCESS_KEY_ID`, `PASSWORD`, `PASSWD`, `PASSPHRASE`, `PRIVATE_KEY`, `CREDENTIAL`, `CREDENTIALS`, `AUTH_HEADER`, `AUTHORIZATION`
+  - prefixes: `OPENAI_*`, `ANTHROPIC_*`
+  - exact names: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_SECURITY_TOKEN`, `DATABASE_URL`, `GH_TOKEN`, `GITHUB_TOKEN`, `JEV_API_KEY`, `PGPASSWORD`, `TYPESAFE_API_KEY`
+  - preserves standard runtime variables (`PATH`, `HOME`, `USER`, `TERM`, `SHELL`, `LANG`, `LC_*`, `TMPDIR`, `VIRTUAL_ENV`, `PYTHONPATH`, `XDG_*`, `SSH_AUTH_SOCK`, and `AGENTDIR_*` including `AGENTDIR_SESSION`)
+  - records only the scrubbed count (`X-AgentDir-Env-Scrubbed`) and stripped variable names (`X-AgentDir-Env-Scrubbed-Keys`) in event headers, never values
+- emitted envelope subjects, redactable headers, and bodies are redacted for common secret-like patterns before persistence
 - `doctor` errors on persisted secret-like envelope bodies
 - `agentdir secrets scan` reports only affected paths and pattern labels
 - `agentdir secrets redact --apply` redacts affected bodies and rebuilds the derived index
 - configurable redaction policy is future work
 - signing and encryption are future work
+
+Responsibilities intentionally left to the outer environment:
+
+- filesystem, network, process, syscall, and privilege isolation belong to the surrounding agent harness, container, or VM
+- wrapped commands run with the invoking user's local permissions and host access
+- because envelopes live as plain files owned by that user, AgentDir relies on cooperative agents and local filesystem permissions rather than kernel-enforced tamper prevention
 
 Future security features:
 
@@ -653,7 +671,7 @@ Future security features:
 | --- | --- |
 | Directory scan race | Idempotent indexing, duplicate detection, periodic rebuild. |
 | Index drift | Raw envelopes canonical, rebuild command required. |
-| Secret leakage | No environment capture by default, bounded command output, stored-output redaction, and `doctor` warnings. |
+| Secret leakage | No environment capture by default, opt-in `--scrub-env` child filtering, bounded command output, stored-output redaction, and `doctor` warnings. |
 | Overbuilt queue semantics | Task state is append-only, no distributed lease promise. |
 | Large directory performance | Shard by session and actor. |
 | Metadata inconsistency | Required header schema plus doctor command. |
