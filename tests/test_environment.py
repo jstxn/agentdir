@@ -388,3 +388,22 @@ def test_adopt_dry_run_reports_hook_managers(tmp_path: Path) -> None:
     assert str(repo / "package.json") in lefthook["evidence"]
     assert any("lefthook" in warning for warning in plan["warnings"])
     assert not (repo / ".agentdir").exists()
+
+
+def test_environment_specs_match_hook_owner_signatures() -> None:
+    from agentdir.environment import (
+        HOOK_MANAGER_SPECS,
+        HOOK_OWNER_SIGNATURES,
+        RULE_GENERATOR_SPECS,
+        identify_hook_owner,
+    )
+
+    assert [spec.name for spec in RULE_GENERATOR_SPECS] == ["rulesync"]
+    assert [spec.name for spec in HOOK_MANAGER_SPECS] == ["lefthook", "husky", "pre-commit"]
+    assert HOOK_OWNER_SIGNATURES == tuple(
+        (spec.name, spec.hook_signatures) for spec in HOOK_MANAGER_SPECS if spec.hook_signatures
+    )
+    for spec in HOOK_MANAGER_SPECS:
+        for signature in spec.hook_signatures:
+            assert identify_hook_owner(f"#!/bin/sh\n# {signature}\n") == spec.name
+    assert identify_hook_owner("#!/bin/sh\necho custom\n") is None
