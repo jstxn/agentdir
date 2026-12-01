@@ -15,10 +15,15 @@ def commit_initial(repo: Path) -> None:
     subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
 
 
+def sync_hook_env() -> dict[str, str]:
+    return {**os.environ, "AGENTDIR_HOOK_SYNC": "1"}
+
+
 def add_worktree(repo: Path, path: Path, branch: str) -> Path:
     subprocess.run(
         ["git", "worktree", "add", str(path), "-b", branch],
         cwd=repo,
+        env=sync_hook_env(),
         check=True,
         capture_output=True,
     )
@@ -44,6 +49,7 @@ def hook_test_env(tmp_path: Path, **extra: str) -> dict[str, str]:
     env = os.environ.copy()
     env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
     env["PYTHONPATH"] = str(SRC_ROOT)
+    env.setdefault("AGENTDIR_HOOK_SYNC", "1")
     env.update(extra)
     return env
 
@@ -234,6 +240,7 @@ def test_linked_worktree_move_preserves_current_final_head_and_last_session(
     subprocess.run(
         ["git", "commit", "-m", "Move worktree"],
         cwd=moved,
+        env=sync_hook_env(),
         check=True,
         capture_output=True,
     )
@@ -388,6 +395,7 @@ def test_explicit_root_finish_uses_the_linked_worktree_checkout(tmp_path: Path) 
     subprocess.run(
         ["git", "commit", "-m", "Linked implementation"],
         cwd=worktree,
+        env=sync_hook_env(),
         check=True,
         capture_output=True,
     )
@@ -636,3 +644,99 @@ def test_worktree_ignores_a_main_directory_that_is_not_a_store(tmp_path: Path) -
     resolved = run_cli("root", cwd=worktree).stdout.strip()
 
     assert Path(resolved) == (worktree / ".agentdir").resolve()
+
+
+def test_linked_worktrees_do_not_block_each_other_on_work_start_expand_or_finish(
+    tmp_path: Path,
+) -> None:
+    from agentdir.control import work_start_lock_key
+    from agentdir.locking import lifecycle_lock
+    from agentdir.sessions import session_pointer_lock_key
+
+    repo = adopted_repo(tmp_path)
+    worktree = add_worktree(repo, tmp_path / "feature", "feature")
+    store = repo / ".agentdir"
+
+    prior = tmp_path / "prior.txt"
+    prior.write_text("worktree concurrent lock isolation marker", encoding="utf-8")
+    run_cli("session", "start", "--id", "prior-shared", cwd=repo)
+    run_cli("emit", "--type", "agent.message", "--body", str(prior), cwd=repo)
+    run_cli("session", "end", "--summary", str(prior), cwd=repo)
+
+    main_started = json.loads(
+        run_cli("work", "start", "main checkout task", "--no-context", "--json", cwd=repo).stdout
+    )
+    main_work_key = work_start_lock_key(store, cwd=repo)
+    main_pointer_key = session_pointer_lock_key(store, cwd=repo)
+    assert main_work_key != work_start_lock_key(store, cwd=worktree)
+    assert main_pointer_key != session_pointer_lock_key(store, cwd=worktree)
+
+    timeout_env = {"AGENTDIR_LOCK_TIMEOUT": "0.3"}
+    with lifecycle_lock(store, main_work_key), lifecycle_lock(store, main_pointer_key):
+        # The linked worktree must complete start, expand, review, and finish
+        # without waiting on the main checkout's workspace locks.
+        wt_started = json.loads(
+            run_cli(
+                "work",
+                "start",
+                "worktree concurrent lock isolation marker",
+                "--json",
+                cwd=worktree,
+                env_extra=timeout_env,
+            ).stdout
+        )
+        wt_pack_id = wt_started["context_pack"]["pack_id"]
+        wt_expanded = json.loads(
+            run_cli(
+                "work",
+                "context",
+                "--pack",
+                wt_pack_id,
+                "--expand",
+                "1",
+                "--json",
+                cwd=worktree,
+                env_extra=timeout_env,
+            ).stdout
+        )
+        run_cli(
+            "work",
+            "context",
+            "--pack",
+            wt_pack_id,
+            "--none-relevant",
+            "--reason",
+            "verified independent worktree lock",
+            cwd=worktree,
+            env_extra=timeout_env,
+        )
+        wt_finished = json.loads(
+            run_cli(
+                "work",
+                "finish",
+                "--no-doctor",
+                "--json",
+                cwd=worktree,
+                env_extra=timeout_env,
+            ).stdout
+        )
+
+        # Confirm the held locks genuinely serialize the main checkout itself.
+        blocked_main = run_cli(
+            "work",
+            "start",
+            "main blocked while locked",
+            "--no-context",
+            cwd=repo,
+            env_extra={"AGENTDIR_LOCK_TIMEOUT": "0.1"},
+            expected_returncode=3,
+        )
+        assert main_work_key in blocked_main.stderr
+
+    main_current = json.loads(run_cli("session", "current", "--json", cwd=repo).stdout)
+    wt_status = json.loads(run_cli("status", "--json", cwd=worktree).stdout)
+    assert wt_expanded["receipt"]["recorded"] is True
+    assert wt_finished["ended_session"]["session_id"] == wt_started["session"]["session_id"]
+    assert main_current["session_id"] == main_started["session"]["session_id"]
+    assert wt_status["session"]["active"] is False
+    assert wt_status["session"]["latest"]["session_id"] == wt_started["session"]["session_id"]

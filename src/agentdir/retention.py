@@ -84,7 +84,7 @@ def archive_sessions(
             targets.append((candidate, target))
         try:
             for candidate, target in targets:
-                with session_pointer_lock(paths.root):
+                with session_pointer_lock(paths.root, session_id=candidate.session_id):
                     with lifecycle_lock(paths.root, f"session:{candidate.session_id}"):
                         current_active = _active_session_ids(paths.root)
                         if candidate.session_id in current_active:
@@ -169,7 +169,7 @@ def prune_sessions(
     if apply:
         try:
             for candidate in list(selected):
-                with session_pointer_lock(paths.root):
+                with session_pointer_lock(paths.root, session_id=candidate.session_id):
                     with lifecycle_lock(paths.root, f"session:{candidate.session_id}"):
                         if candidate.store == "sessions":
                             current_active = _active_session_ids(paths.root)
@@ -282,6 +282,13 @@ def _active_session_ids(root: Path) -> set[str]:
         label = pointer.relative_to(paths.root)
         try:
             payload = json.loads(pointer.read_text(encoding="utf-8"))
+        except FileNotFoundError as exc:
+            if not pointer.is_symlink():
+                continue
+            raise AgentDirStateError(
+                f"Cannot determine active sessions (corrupt {label}?): {exc}. "
+                "Fix or remove the state file before archiving or pruning."
+            ) from exc
         except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise AgentDirStateError(
                 f"Cannot determine active sessions (corrupt {label}?): {exc}. "
