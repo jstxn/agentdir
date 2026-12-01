@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib
+import inspect
 import json
 import os
 import sys
@@ -10,136 +12,207 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .actors import create_actor, send_message
-from .artifacts import add_artifact
-from .audit import (
-    audit_claims,
-    audit_recorded_claims,
-    audit_session,
-    format_claims_audit,
-    format_session_audit,
-    strict_claims_exit_code,
-    strict_session_exit_code,
-)
-from .claims import (
-    CLAIM_FAMILIES,
-    OUTCOME_FAILED,
-    OUTCOME_PASSED,
-    OUTCOME_RETRACTED,
-    format_claims,
-    record_claim,
-    recorded_claims,
-)
-from .context import (
-    CONSUMPTION_PURPOSES,
-    audit_context_pack,
-    build_context_pack,
-    cite_context_sources,
-    consume_context_sources,
-    emit_context_pack,
-    format_context_audit,
-    format_context_pack,
-    write_context_pack,
-)
-from .capture import DEFAULT_MAX_CAPTURE_BYTES, run_tool
-from .control import (
-    _repo_cwd_for_root,
-    adopt_repo,
-    brief_work_finish,
-    build_final_report,
-    build_status,
-    expand_work_context,
-    finish_work,
-    format_context_expansion_completion,
-    format_context_expansion_content,
-    format_final_report,
-    format_status,
-    format_work_start,
-    review_work_context,
-    show_work_context,
-    start_work,
-)
-from .daemon import format_memory_daemon_status, memory_daemon_status
-from .daemon import run_memory_daemon, start_memory_daemon, stop_memory_daemon
-from .doctor import run_doctor
-from .environment import (
-    HOOK_MANAGER_CORE_HOOKSPATH,
-    detect_environment,
-    has_rule_generator,
-)
-from .events import emit_event
-from .federation import VISIBILITY_CHOICES, add_root_to_group, create_root_group
-from .federation import doctor_registered_roots, format_federated_hits, format_registered_roots
-from .federation import format_root_diagnostics, format_root_groups, format_root_suggestions
-from .federation import list_registered_roots, list_root_groups, rebuild_registered_roots, register_root, remove_registered_root
-from .federation import remove_root_from_group, suggest_roots
-from .federation import search_federated_memory
-from .git import git_common_root
-from .gitignore import GITIGNORE_CHOICES, ensure_agentdir_ignored, gitignore_plan
-from .hooks import (
-    DEFAULT_HOOKS,
-    MANAGED_MARKER,
-    can_refresh_manager_hook_backup,
-    hook_status,
-    install_hooks,
-    record_hook_event,
-    resolve_git_hooks_dir,
-    uninstall_hooks,
-)
-from .index import rebuild_index, update_index
-from .memory import (
-    DEFAULT_MIN_SCORE,
-    RETRIEVAL_AUTO,
-    RETRIEVAL_EXECUTION_MODES,
-    RETRIEVAL_MODES,
-    explain_memory_match,
-    memory_backend_status,
-)
-from .memory import configure_context_reranker, configure_embeddings, configure_team_backend, configure_vector_backend
-from .memory import format_memory_explanation, format_memory_hits, memory_stats, search_memory
-from .query import query_messages
-from .replay import replay_session
-from .retention import (
-    archive_sessions,
-    format_retention_result,
-    prune_sessions,
-)
-from .review import (
-    EVIDENCE_FAMILIES,
-    classify_evidence_command,
-    evidence_brief,
-    evidence_rows,
-    filter_evidence,
-    format_evidence,
-    format_evidence_brief,
-    format_summary,
-    format_timeline,
-    summarize_session,
-    timeline_rows,
-)
-from .sessions import end_session, ensure_session, read_current_session, require_current_session, start_session
-from .rendering import rich_doctor
-from .secrets import (
-    format_secret_findings,
-    format_secret_redaction,
-    redact_secret_records,
-    scan_secret_records,
-)
-from .skills import (
-    BROAD_PROJECT_INTEGRATIONS,
-    INTEGRATION_NAMES,
-    InstalledSkill,
-    codex_skill_path_no_create,
-    generic_guidance_path_no_create,
-    install_codex_skill,
-    install_generic_guidance,
-    install_integrations,
-    integration_doctor,
-    integration_plan,
-    uninstall_integrations,
-)
+from .git import git_common_root, git_root
 from .store import AgentDirError, init_root, require_root, resolve_root
-from .upgrade import UpgradeOptions, format_upgrade_result, upgrade_agentdir, upgrade_exit_code
+
+# Lightweight copies of CLI parser choices/defaults so `build_parser()` does not
+# eagerly import memory, federation, context, review, claims, capture, or skills.
+_VISIBILITY_CHOICES = ("private", "team", "machine")
+_DEFAULT_MIN_SCORE = 0.05
+_RETRIEVAL_AUTO = "auto"
+_RETRIEVAL_MODES = ("auto", "hybrid", "document", "semantic")
+_RETRIEVAL_EXECUTION_MODES = (*_RETRIEVAL_MODES, "semantic-hybrid")
+_DEFAULT_MAX_CAPTURE_BYTES = 256 * 1024
+_GITIGNORE_CHOICES = ("ask", "project", "user", "none")
+_INTEGRATION_NAMES = ("generic", "codex", "claude", "copilot", "cursor", "windsurf", "rulesync")
+_CONSUMPTION_PURPOSES = ("plan", "tool", "answer", "handoff")
+_EVIDENCE_FAMILIES = ("test", "lint", "typecheck", "build", "doctor", "release", "diagnostic")
+_CLAIM_FAMILIES = ("test", "lint", "typecheck", "build", "doctor", "release")
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "create_actor": (".actors", "create_actor"),
+    "send_message": (".actors", "send_message"),
+    "add_artifact": (".artifacts", "add_artifact"),
+    "audit_claims": (".audit", "audit_claims"),
+    "audit_recorded_claims": (".audit", "audit_recorded_claims"),
+    "audit_session": (".audit", "audit_session"),
+    "format_claims_audit": (".audit", "format_claims_audit"),
+    "format_session_audit": (".audit", "format_session_audit"),
+    "strict_claims_exit_code": (".audit", "strict_claims_exit_code"),
+    "strict_session_exit_code": (".audit", "strict_session_exit_code"),
+    "CLAIM_FAMILIES": (".claims", "CLAIM_FAMILIES"),
+    "OUTCOME_FAILED": (".claims", "OUTCOME_FAILED"),
+    "OUTCOME_PASSED": (".claims", "OUTCOME_PASSED"),
+    "OUTCOME_RETRACTED": (".claims", "OUTCOME_RETRACTED"),
+    "format_claims": (".claims", "format_claims"),
+    "record_claim": (".claims", "record_claim"),
+    "recorded_claims": (".claims", "recorded_claims"),
+    "CONSUMPTION_PURPOSES": (".context", "CONSUMPTION_PURPOSES"),
+    "audit_context_pack": (".context", "audit_context_pack"),
+    "build_context_pack": (".context", "build_context_pack"),
+    "cite_context_sources": (".context", "cite_context_sources"),
+    "consume_context_sources": (".context", "consume_context_sources"),
+    "emit_context_pack": (".context", "emit_context_pack"),
+    "format_context_audit": (".context", "format_context_audit"),
+    "format_context_pack": (".context", "format_context_pack"),
+    "write_context_pack": (".context", "write_context_pack"),
+    "DEFAULT_MAX_CAPTURE_BYTES": (".capture", "DEFAULT_MAX_CAPTURE_BYTES"),
+    "run_tool": (".capture", "run_tool"),
+    "adopt_repo": (".control", "adopt_repo"),
+    "brief_work_finish": (".control", "brief_work_finish"),
+    "build_final_report": (".control", "build_final_report"),
+    "build_status": (".control", "build_status"),
+    "expand_work_context": (".control", "expand_work_context"),
+    "finish_work": (".control", "finish_work"),
+    "format_context_expansion_completion": (".control", "format_context_expansion_completion"),
+    "format_context_expansion_content": (".control", "format_context_expansion_content"),
+    "format_final_report": (".control", "format_final_report"),
+    "format_status": (".control", "format_status"),
+    "format_work_start": (".control", "format_work_start"),
+    "review_work_context": (".control", "review_work_context"),
+    "show_work_context": (".control", "show_work_context"),
+    "start_work": (".control", "start_work"),
+    "format_memory_daemon_status": (".daemon", "format_memory_daemon_status"),
+    "memory_daemon_status": (".daemon", "memory_daemon_status"),
+    "run_memory_daemon": (".daemon", "run_memory_daemon"),
+    "start_memory_daemon": (".daemon", "start_memory_daemon"),
+    "stop_memory_daemon": (".daemon", "stop_memory_daemon"),
+    "run_doctor": (".doctor", "run_doctor"),
+    "HOOK_MANAGER_CORE_HOOKSPATH": (".environment", "HOOK_MANAGER_CORE_HOOKSPATH"),
+    "detect_environment": (".environment", "detect_environment"),
+    "has_rule_generator": (".environment", "has_rule_generator"),
+    "emit_event": (".events", "emit_event"),
+    "VISIBILITY_CHOICES": (".federation", "VISIBILITY_CHOICES"),
+    "add_root_to_group": (".federation", "add_root_to_group"),
+    "create_root_group": (".federation", "create_root_group"),
+    "doctor_registered_roots": (".federation", "doctor_registered_roots"),
+    "format_federated_hits": (".federation", "format_federated_hits"),
+    "format_registered_roots": (".federation", "format_registered_roots"),
+    "format_root_diagnostics": (".federation", "format_root_diagnostics"),
+    "format_root_groups": (".federation", "format_root_groups"),
+    "format_root_suggestions": (".federation", "format_root_suggestions"),
+    "list_registered_roots": (".federation", "list_registered_roots"),
+    "list_root_groups": (".federation", "list_root_groups"),
+    "rebuild_registered_roots": (".federation", "rebuild_registered_roots"),
+    "register_root": (".federation", "register_root"),
+    "remove_registered_root": (".federation", "remove_registered_root"),
+    "remove_root_from_group": (".federation", "remove_root_from_group"),
+    "suggest_roots": (".federation", "suggest_roots"),
+    "search_federated_memory": (".federation", "search_federated_memory"),
+    "GITIGNORE_CHOICES": (".gitignore", "GITIGNORE_CHOICES"),
+    "ensure_agentdir_ignored": (".gitignore", "ensure_agentdir_ignored"),
+    "gitignore_plan": (".gitignore", "gitignore_plan"),
+    "DEFAULT_HOOKS": (".hooks", "DEFAULT_HOOKS"),
+    "MANAGED_MARKER": (".hooks", "MANAGED_MARKER"),
+    "can_refresh_manager_hook_backup": (".hooks", "can_refresh_manager_hook_backup"),
+    "hook_status": (".hooks", "hook_status"),
+    "install_hooks": (".hooks", "install_hooks"),
+    "record_hook_event": (".hooks", "record_hook_event"),
+    "resolve_git_hooks_dir": (".hooks", "resolve_git_hooks_dir"),
+    "uninstall_hooks": (".hooks", "uninstall_hooks"),
+    "rebuild_index": (".index", "rebuild_index"),
+    "update_index": (".index", "update_index"),
+    "DEFAULT_MIN_SCORE": (".memory", "DEFAULT_MIN_SCORE"),
+    "RETRIEVAL_AUTO": (".memory", "RETRIEVAL_AUTO"),
+    "RETRIEVAL_EXECUTION_MODES": (".memory", "RETRIEVAL_EXECUTION_MODES"),
+    "RETRIEVAL_MODES": (".memory", "RETRIEVAL_MODES"),
+    "explain_memory_match": (".memory", "explain_memory_match"),
+    "memory_backend_status": (".memory", "memory_backend_status"),
+    "configure_context_reranker": (".memory", "configure_context_reranker"),
+    "configure_embeddings": (".memory", "configure_embeddings"),
+    "configure_team_backend": (".memory", "configure_team_backend"),
+    "configure_vector_backend": (".memory", "configure_vector_backend"),
+    "format_memory_explanation": (".memory", "format_memory_explanation"),
+    "format_memory_hits": (".memory", "format_memory_hits"),
+    "memory_stats": (".memory", "memory_stats"),
+    "search_memory": (".memory", "search_memory"),
+    "query_messages": (".query", "query_messages"),
+    "replay_session": (".replay", "replay_session"),
+    "archive_sessions": (".retention", "archive_sessions"),
+    "format_retention_result": (".retention", "format_retention_result"),
+    "prune_sessions": (".retention", "prune_sessions"),
+    "EVIDENCE_FAMILIES": (".review", "EVIDENCE_FAMILIES"),
+    "classify_evidence_command": (".review", "classify_evidence_command"),
+    "evidence_brief": (".review", "evidence_brief"),
+    "evidence_rows": (".review", "evidence_rows"),
+    "filter_evidence": (".review", "filter_evidence"),
+    "format_evidence": (".review", "format_evidence"),
+    "format_evidence_brief": (".review", "format_evidence_brief"),
+    "format_summary": (".review", "format_summary"),
+    "format_timeline": (".review", "format_timeline"),
+    "summarize_session": (".review", "summarize_session"),
+    "timeline_rows": (".review", "timeline_rows"),
+    "end_session": (".sessions", "end_session"),
+    "ensure_session": (".sessions", "ensure_session"),
+    "read_current_session": (".sessions", "read_current_session"),
+    "require_current_session": (".sessions", "require_current_session"),
+    "start_session": (".sessions", "start_session"),
+    "rich_doctor": (".rendering", "rich_doctor"),
+    "format_secret_findings": (".secrets", "format_secret_findings"),
+    "format_secret_redaction": (".secrets", "format_secret_redaction"),
+    "redact_secret_records": (".secrets", "redact_secret_records"),
+    "scan_secret_records": (".secrets", "scan_secret_records"),
+    "BROAD_PROJECT_INTEGRATIONS": (".skills", "BROAD_PROJECT_INTEGRATIONS"),
+    "INTEGRATION_NAMES": (".skills", "INTEGRATION_NAMES"),
+    "InstalledSkill": (".skills", "InstalledSkill"),
+    "codex_skill_path_no_create": (".skills", "codex_skill_path_no_create"),
+    "generic_guidance_path_no_create": (".skills", "generic_guidance_path_no_create"),
+    "install_codex_skill": (".skills", "install_codex_skill"),
+    "install_generic_guidance": (".skills", "install_generic_guidance"),
+    "install_integrations": (".skills", "install_integrations"),
+    "integration_doctor": (".skills", "integration_doctor"),
+    "integration_plan": (".skills", "integration_plan"),
+    "uninstall_integrations": (".skills", "uninstall_integrations"),
+    "UpgradeOptions": (".upgrade", "UpgradeOptions"),
+    "format_upgrade_result": (".upgrade", "format_upgrade_result"),
+    "upgrade_agentdir": (".upgrade", "upgrade_agentdir"),
+    "upgrade_exit_code": (".upgrade", "upgrade_exit_code"),
+}
+
+
+def _lazy(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    module = importlib.import_module(module_name, __package__)
+    value = getattr(module, attr_name)
+    globals()[name] = value
+    return value
+
+
+def __getattr__(name: str) -> Any:
+    return _lazy(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
+
+
+def _accepts_keyword(func: object, keyword: str) -> bool:
+    try:
+        sig = inspect.signature(func)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return True
+    return keyword in sig.parameters or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+    )
+
+
+def _repo_cwd_for_root(root: Path, explicit_root: bool) -> Path | None:
+    if not explicit_root:
+        return None
+    normalized = root.expanduser().resolve()
+    if normalized.name == ".agentdir" and normalized.parent.exists():
+        return normalized.parent
+    probe = normalized if normalized.exists() else normalized.parent
+    if probe.exists():
+        detected = git_root(probe)
+        if detected is not None:
+            return detected
+    return None
 
 
 def read_body(path: str | None) -> str:
@@ -205,7 +278,7 @@ class _ContextExpansionCliDelivery:
             sys.stdout.write(prefix)
         else:
             sys.stdout.write(
-                format_context_expansion_content(
+                _lazy("format_context_expansion_content")(
                     result,
                     invocation=self.invocation,
                     command_root=self.command_root,
@@ -223,14 +296,14 @@ class _ContextExpansionCliDelivery:
             )
             sys.stdout.write(f',\n  "receipt": {receipt},\n  "warnings": {warnings}\n}}\n')
         else:
-            sys.stdout.write(format_context_expansion_completion(result))
+            sys.stdout.write(_lazy("format_context_expansion_completion")(result))
         sys.stdout.flush()
 
 
 def setup_plan(args: argparse.Namespace, *, mode: str) -> dict[str, object]:
     root = command_root(args, create=False)
     repo_cwd = _repo_cwd_for_args(args, root)
-    environment = detect_environment(cwd=repo_cwd)
+    environment = _lazy("detect_environment")(cwd=repo_cwd)
     selection = resolve_setup_selection(args, environment)
     already_adopted = bool(
         mode == "adopt"
@@ -261,7 +334,7 @@ def setup_plan(args: argparse.Namespace, *, mode: str) -> dict[str, object]:
     skill_target = getattr(args, "codex_skill", getattr(args, "install_skill", "none"))
     codex_skill = None
     if skill_target != "none":
-        path = codex_skill_path_no_create(
+        path = _lazy("codex_skill_path_no_create")(
             root,
             target=skill_target,
             cwd=repo_cwd,
@@ -276,7 +349,7 @@ def setup_plan(args: argparse.Namespace, *, mode: str) -> dict[str, object]:
         }
     generic = None
     if selection["install_legacy_generic"]:
-        path = generic_guidance_path_no_create(
+        path = _lazy("generic_guidance_path_no_create")(
             root,
             target=args.install_generic,
             cwd=repo_cwd,
@@ -299,14 +372,14 @@ def setup_plan(args: argparse.Namespace, *, mode: str) -> dict[str, object]:
         "hooks": [] if args.no_hooks else hooks_install_plan(force=args.force, cwd=repo_cwd),
         "codex_skill": codex_skill,
         "generic_guidance": generic,
-        "integrations": integration_plan(
+        "integrations": _lazy("integration_plan")(
             root,
             names,
             target=args.integration_target,
             force=args.force,
             cwd=repo_cwd,
         ) if names else [],
-        "gitignore": gitignore_plan(
+        "gitignore": _lazy("gitignore_plan")(
             target=getattr(args, "gitignore", "none"),
             cwd=repo_cwd or Path.cwd(),
         ),
@@ -351,12 +424,12 @@ def resolve_setup_selection(
     install_generic = getattr(args, "install_generic", "none")
     adjustments: list[dict[str, str]] = []
     warnings: list[str] = []
-    rulesync = has_rule_generator(environment)
+    rulesync = _lazy("has_rule_generator")(environment)
 
     if mode == "none":
         names: list[str] = []
     else:
-        names = list(BROAD_PROJECT_INTEGRATIONS)
+        names = list(_lazy("BROAD_PROJECT_INTEGRATIONS"))
         if install_generic != integration_target and "generic" in names:
             names.remove("generic")
 
@@ -414,9 +487,10 @@ def resolve_setup_selection(
 
 def hook_manager_warnings(environment: dict[str, object]) -> list[str]:
     warnings: list[str] = []
+    core_hookspath = _lazy("HOOK_MANAGER_CORE_HOOKSPATH")
     for manager in environment.get("hook_managers") or []:
         name = manager.get("name")
-        if name == HOOK_MANAGER_CORE_HOOKSPATH:
+        if name == core_hookspath:
             warnings.append(
                 f"git core.hooksPath={manager.get('hooks_path')} is set; AgentDir installs its hook "
                 "shims into that directory. Tools that regenerate it will remove them; 'agentdir "
@@ -502,15 +576,18 @@ def hooks_install_plan(
     hooks: list[str] | None = None,
     cwd: str | Path | None = None,
 ) -> list[dict[str, object]]:
+    default_hooks = _lazy("DEFAULT_HOOKS")
+    managed_marker = _lazy("MANAGED_MARKER")
+    can_refresh_backup = _lazy("can_refresh_manager_hook_backup")
     hooks_dir = git_hooks_dir_no_create(cwd)
     plan: list[dict[str, object]] = []
-    for name in hooks or list(DEFAULT_HOOKS):
+    for name in hooks or list(default_hooks):
         path = hooks_dir / name
         original = hooks_dir / f"{name}.agentdir-original"
         existing = path.read_text(encoding="utf-8", errors="ignore") if path.is_file() else ""
         backup = original.read_text(encoding="utf-8", errors="ignore") if original.is_file() else ""
-        managed = MANAGED_MARKER in existing
-        refresh_manager_backup = can_refresh_manager_hook_backup(existing, backup)
+        managed = managed_marker in existing
+        refresh_manager_backup = can_refresh_backup(existing, backup)
         if not path.exists():
             action = "create"
         elif managed:
@@ -541,13 +618,15 @@ def hooks_uninstall_plan(
     *,
     cwd: str | Path | None = None,
 ) -> list[dict[str, object]]:
+    default_hooks = _lazy("DEFAULT_HOOKS")
+    managed_marker = _lazy("MANAGED_MARKER")
     hooks_dir = git_hooks_dir_no_create(cwd)
     plan: list[dict[str, object]] = []
-    for name in hooks or list(DEFAULT_HOOKS):
+    for name in hooks or list(default_hooks):
         path = hooks_dir / name
         original = hooks_dir / f"{name}.agentdir-original"
         existing = path.read_text(encoding="utf-8", errors="ignore") if path.is_file() else ""
-        managed = MANAGED_MARKER in existing
+        managed = managed_marker in existing
         if managed and original.exists():
             action = "restore-original"
         elif managed:
@@ -571,7 +650,7 @@ def hooks_uninstall_plan(
 
 
 def git_hooks_dir_no_create(cwd: str | Path | None = None) -> Path:
-    return resolve_git_hooks_dir(cwd)
+    return _lazy("resolve_git_hooks_dir")(cwd)
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -601,11 +680,11 @@ def command_root(args: argparse.Namespace, *, create: bool = False) -> Path:
 
 def cmd_emit(args: argparse.Namespace) -> int:
     root = command_root(args, create=True)
-    session = read_current_session(root) if not args.session else None
+    session = _lazy("read_current_session")(root) if not args.session else None
     session_id = args.session or (session.session_id if session else None)
     if not session_id:
-        session_id = start_session(root, title="AgentDir manual event").session_id
-    delivered = emit_event(
+        session_id = _lazy("start_session")(root, title="AgentDir manual event").session_id
+    delivered = _lazy("emit_event")(
         root,
         session_id=session_id,
         event_type=args.type,
@@ -636,7 +715,7 @@ def cmd_emit(args: argparse.Namespace) -> int:
 
 
 def cmd_actor_create(args: argparse.Namespace) -> int:
-    inbox, outbox = create_actor(command_root(args, create=True), args.actor_id)
+    inbox, outbox = _lazy("create_actor")(command_root(args, create=True), args.actor_id)
     if args.json:
         print_json({"actor_id": args.actor_id, "inbox": str(inbox), "outbox": str(outbox)})
     else:
@@ -647,8 +726,8 @@ def cmd_actor_create(args: argparse.Namespace) -> int:
 
 def cmd_send(args: argparse.Namespace) -> int:
     root = command_root(args, create=True)
-    current = read_current_session(root) if not args.session else None
-    inbox, outbox = send_message(
+    current = _lazy("read_current_session")(root) if not args.session else None
+    inbox, outbox = _lazy("send_message")(
         root=root,
         from_actor=args.from_actor,
         to_actor=args.to_actor,
@@ -676,7 +755,7 @@ def cmd_send(args: argparse.Namespace) -> int:
 
 
 def cmd_artifact_add(args: argparse.Namespace) -> int:
-    artifact = add_artifact(command_root(args, create=True), args.path)
+    artifact = _lazy("add_artifact")(command_root(args, create=True), args.path)
     print_json(
         {
             "sha256": artifact.sha256,
@@ -689,19 +768,19 @@ def cmd_artifact_add(args: argparse.Namespace) -> int:
 
 
 def cmd_index_rebuild(args: argparse.Namespace) -> int:
-    result = rebuild_index(command_root(args, create=True))
+    result = _lazy("rebuild_index")(command_root(args, create=True))
     print_json({"indexed": result.indexed, "malformed": result.malformed, "duplicates": result.duplicates})
     return 0
 
 
 def cmd_index_update(args: argparse.Namespace) -> int:
-    result = update_index(command_root(args, create=True))
+    result = _lazy("update_index")(command_root(args, create=True))
     print_json({"indexed": result.indexed, "malformed": result.malformed, "duplicates": result.duplicates})
     return 0
 
 
 def cmd_roots_register(args: argparse.Namespace) -> int:
-    entry = register_root(command_root(args, create=True), args.path, name=args.name, visibility=args.visibility)
+    entry = _lazy("register_root")(command_root(args, create=True), args.path, name=args.name, visibility=args.visibility)
     if args.json:
         print_json(entry)
     else:
@@ -710,16 +789,16 @@ def cmd_roots_register(args: argparse.Namespace) -> int:
 
 
 def cmd_roots_list(args: argparse.Namespace) -> int:
-    roots = list_registered_roots(command_root(args, create=True))
+    roots = _lazy("list_registered_roots")(command_root(args, create=True))
     if args.json:
         print_json(roots)
     else:
-        print(format_registered_roots(roots), end="")
+        print(_lazy("format_registered_roots")(roots), end="")
     return 0
 
 
 def cmd_roots_remove(args: argparse.Namespace) -> int:
-    removed = remove_registered_root(command_root(args, create=True), args.identifier)
+    removed = _lazy("remove_registered_root")(command_root(args, create=True), args.identifier)
     if args.json:
         print_json(removed)
     else:
@@ -728,7 +807,7 @@ def cmd_roots_remove(args: argparse.Namespace) -> int:
 
 
 def cmd_roots_rebuild(args: argparse.Namespace) -> int:
-    results = rebuild_registered_roots(
+    results = _lazy("rebuild_registered_roots")(
         command_root(args, create=True),
         group=args.group,
         stale_only=args.stale,
@@ -746,25 +825,25 @@ def cmd_roots_rebuild(args: argparse.Namespace) -> int:
 
 
 def cmd_roots_suggest(args: argparse.Namespace) -> int:
-    suggestions = suggest_roots(command_root(args, create=True), near=args.near)
+    suggestions = _lazy("suggest_roots")(command_root(args, create=True), near=args.near)
     if args.json:
         print_json(suggestions)
     else:
-        print(format_root_suggestions(suggestions), end="")
+        print(_lazy("format_root_suggestions")(suggestions), end="")
     return 0
 
 
 def cmd_roots_doctor(args: argparse.Namespace) -> int:
-    diagnostics = doctor_registered_roots(command_root(args, create=True), group=args.group)
+    diagnostics = _lazy("doctor_registered_roots")(command_root(args, create=True), group=args.group)
     if args.json:
         print_json(diagnostics)
     else:
-        print(format_root_diagnostics(diagnostics), end="")
+        print(_lazy("format_root_diagnostics")(diagnostics), end="")
     return 0
 
 
 def cmd_roots_group_create(args: argparse.Namespace) -> int:
-    group = create_root_group(command_root(args, create=True), args.name, args.members)
+    group = _lazy("create_root_group")(command_root(args, create=True), args.name, args.members)
     if args.json:
         print_json(group)
     else:
@@ -773,16 +852,16 @@ def cmd_roots_group_create(args: argparse.Namespace) -> int:
 
 
 def cmd_roots_group_list(args: argparse.Namespace) -> int:
-    groups = list_root_groups(command_root(args, create=True))
+    groups = _lazy("list_root_groups")(command_root(args, create=True))
     if args.json:
         print_json(groups)
     else:
-        print(format_root_groups(groups), end="")
+        print(_lazy("format_root_groups")(groups), end="")
     return 0
 
 
 def cmd_roots_group_add(args: argparse.Namespace) -> int:
-    group = add_root_to_group(command_root(args, create=True), args.name, args.root_id)
+    group = _lazy("add_root_to_group")(command_root(args, create=True), args.name, args.root_id)
     if args.json:
         print_json(group)
     else:
@@ -791,7 +870,7 @@ def cmd_roots_group_add(args: argparse.Namespace) -> int:
 
 
 def cmd_roots_group_remove(args: argparse.Namespace) -> int:
-    group = remove_root_from_group(command_root(args, create=True), args.name, args.root_id)
+    group = _lazy("remove_root_from_group")(command_root(args, create=True), args.name, args.root_id)
     if args.json:
         print_json(group)
     else:
@@ -800,7 +879,7 @@ def cmd_roots_group_remove(args: argparse.Namespace) -> int:
 
 
 def cmd_archive(args: argparse.Namespace) -> int:
-    result = archive_sessions(
+    result = _lazy("archive_sessions")(
         command_root(args, create=True),
         sessions=args.sessions,
         older_than_days=args.older_than_days,
@@ -810,12 +889,12 @@ def cmd_archive(args: argparse.Namespace) -> int:
     if args.json:
         print_json(result.as_dict())
     else:
-        print(format_retention_result(result))
+        print(_lazy("format_retention_result")(result))
     return 0
 
 
 def cmd_prune(args: argparse.Namespace) -> int:
-    result = prune_sessions(
+    result = _lazy("prune_sessions")(
         command_root(args, create=True),
         sessions=args.sessions,
         older_than_days=args.older_than_days,
@@ -826,7 +905,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
     if args.json:
         print_json(result.as_dict())
     else:
-        print(format_retention_result(result))
+        print(_lazy("format_retention_result")(result))
     return 0
 
 
@@ -835,8 +914,8 @@ def cmd_query(args: argparse.Namespace) -> int:
     if args.semantic and args.text:
         raise AgentDirError("Use either --text for literal search or --semantic for vector memory search")
     if args.semantic:
-        update_index(root)
-        search = search_federated_memory if args.federated else search_memory
+        _lazy("update_index")(root)
+        search = _lazy("search_federated_memory") if args.federated else _lazy("search_memory")
         rows = search(
             root,
             args.semantic,
@@ -854,7 +933,7 @@ def cmd_query(args: argparse.Namespace) -> int:
             retrieval_mode=args.retrieval,
         )
     else:
-        rows = query_messages(
+        rows = _lazy("query_messages")(
             root,
             session_id=args.session,
             event_type=args.type,
@@ -871,7 +950,8 @@ def cmd_query(args: argparse.Namespace) -> int:
     if args.json:
         print_json(rows)
     elif args.semantic:
-        print(format_federated_hits(rows) if args.federated else format_memory_hits(rows))
+        formatter = _lazy("format_federated_hits") if args.federated else _lazy("format_memory_hits")
+        print(formatter(rows))
     else:
         for row in rows:
             body = (row.get("body_text") or "").strip().replace("\n", "\\n")
@@ -887,9 +967,9 @@ def cmd_query(args: argparse.Namespace) -> int:
 
 def cmd_replay(args: argparse.Namespace) -> int:
     root = command_root(args)
-    update_index(root)
+    _lazy("update_index")(root)
     if args.json:
-        rows = query_messages(root, session_id=args.session, limit=None)
+        rows = _lazy("query_messages")(root, session_id=args.session, limit=None)
         print_json(
             [
                 {
@@ -905,17 +985,17 @@ def cmd_replay(args: argparse.Namespace) -> int:
             ]
         )
         return 0
-    for line in replay_session(root, args.session):
+    for line in _lazy("replay_session")(root, args.session):
         print(line)
     return 0
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    report = run_doctor(command_root(args))
+    report = _lazy("run_doctor")(command_root(args))
     if args.json:
         print_json(report.as_dict())
     else:
-        rendered = rich_doctor(report.as_dict())
+        rendered = _lazy("rich_doctor")(report.as_dict())
         if rendered is not None:
             print(rendered, end="")
         else:
@@ -928,26 +1008,27 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def cmd_secrets_scan(args: argparse.Namespace) -> int:
-    findings = scan_secret_records(command_root(args))
+    findings = _lazy("scan_secret_records")(command_root(args))
     if args.json:
         print_json([asdict(finding) for finding in findings])
     else:
-        print(format_secret_findings(findings))
+        print(_lazy("format_secret_findings")(findings))
     return 1 if findings else 0
 
 
 def cmd_secrets_redact(args: argparse.Namespace) -> int:
-    result = redact_secret_records(command_root(args), apply=args.apply)
+    result = _lazy("redact_secret_records")(command_root(args), apply=args.apply)
     if args.json:
         print_json(result)
     else:
-        print(format_secret_redaction(result))
+        print(_lazy("format_secret_redaction")(result))
     return 0
 
 
 def cmd_upgrade(args: argparse.Namespace) -> int:
-    result = upgrade_agentdir(
-        UpgradeOptions(
+    upgrade_options = _lazy("UpgradeOptions")
+    result = _lazy("upgrade_agentdir")(
+        upgrade_options(
             repo=args.upgrade_repo,
             version=args.upgrade_version,
             adopt=not args.upgrade_no_adopt,
@@ -959,12 +1040,12 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
     if args.upgrade_json:
         print_json(result)
     else:
-        print(format_upgrade_result(result))
-    return upgrade_exit_code(result)
+        print(_lazy("format_upgrade_result")(result))
+    return _lazy("upgrade_exit_code")(result)
 
 
 def cmd_session_start(args: argparse.Namespace) -> int:
-    state = start_session(
+    state = _lazy("start_session")(
         command_root(args, create=True),
         session_id=args.session_id,
         title=args.title,
@@ -979,7 +1060,7 @@ def cmd_session_start(args: argparse.Namespace) -> int:
 
 
 def cmd_session_current(args: argparse.Namespace) -> int:
-    state = read_current_session(command_root(args))
+    state = _lazy("read_current_session")(command_root(args))
     if state is None:
         raise AgentDirError("No active AgentDir session")
     if args.json:
@@ -990,7 +1071,7 @@ def cmd_session_current(args: argparse.Namespace) -> int:
 
 
 def cmd_session_ensure(args: argparse.Namespace) -> int:
-    state = ensure_session(
+    state = _lazy("ensure_session")(
         command_root(args, create=True),
         session_id=args.session_id,
         title=args.title,
@@ -1004,7 +1085,7 @@ def cmd_session_ensure(args: argparse.Namespace) -> int:
 
 
 def cmd_session_end(args: argparse.Namespace) -> int:
-    state = end_session(
+    state = _lazy("end_session")(
         command_root(args),
         status=args.status,
         summary=read_body_or_literal(args.summary),
@@ -1029,36 +1110,42 @@ def cmd_run(args: argparse.Namespace) -> int:
     if session_mode == "auto":
         session_id = None
     elif session_mode == "require":
-        session_id = require_current_session(root).session_id
+        session_id = _lazy("require_current_session")(root).session_id
     elif session_mode == "create":
-        session_id = start_session(root, title=f"AgentDir run: {command[0]}").session_id
+        session_id = _lazy("start_session")(root, title=f"AgentDir run: {command[0]}").session_id
     else:
         session_id = session_mode
-    result = run_tool(
-        root,
-        argv=command,
-        session_id=session_id,
-        tool_name=args.name,
-        cwd=args.cwd,
-        max_capture_bytes=args.max_capture_bytes,
-        redact=not args.no_redact,
-        timeout=args.timeout,
-    )
-    evidence_family = classify_evidence_command(command, tool_name=result.tool)
+    run_tool_fn = _lazy("run_tool")
+    run_kwargs: dict[str, Any] = {
+        "argv": command,
+        "session_id": session_id,
+        "tool_name": args.name,
+        "cwd": args.cwd,
+        "max_capture_bytes": args.max_capture_bytes,
+        "redact": not args.no_redact,
+        "timeout": args.timeout,
+    }
+    if args.scrub_env or _accepts_keyword(run_tool_fn, "scrub_env"):
+        run_kwargs["scrub_env"] = args.scrub_env
+    result = run_tool_fn(root, **run_kwargs)
     if args.json:
-        print_json(
-            {
-                "exit_code": result.exit_code,
-                "session_id": result.session_id,
-                "tool": result.tool,
-                "duration_ms": result.duration_ms,
-                "truncated_streams": list(result.truncated_streams),
-                "timed_out": result.timed_out,
-                "event_path": result.event_path,
-                "evidence_family": evidence_family,
-            }
-        )
+        evidence_family = _lazy("classify_evidence_command")(command, tool_name=result.tool)
+        payload: dict[str, Any] = {
+            "exit_code": result.exit_code,
+            "session_id": result.session_id,
+            "tool": result.tool,
+            "duration_ms": result.duration_ms,
+            "truncated_streams": list(result.truncated_streams),
+            "timed_out": result.timed_out,
+            "event_path": result.event_path,
+            "evidence_family": evidence_family,
+        }
+        scrubbed_keys = getattr(result, "scrubbed_env_keys", None)
+        if scrubbed_keys is not None or args.scrub_env:
+            payload["scrubbed_env_keys"] = list(scrubbed_keys or ())
+        print_json(payload)
     elif not args.quiet:
+        evidence_family = _lazy("classify_evidence_command")(command, tool_name=result.tool)
         if result.stderr_needs_newline:
             sys.stderr.write("\n")
         print(f"agentdir: recorded evidence family={evidence_family}", file=sys.stderr)
@@ -1068,7 +1155,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 def cmd_hooks_install(args: argparse.Namespace) -> int:
     root = command_root(args, create=False)
     repo_cwd = _repo_cwd_for_args(args, root)
-    infos = install_hooks(
+    infos = _lazy("install_hooks")(
         root,
         cwd=repo_cwd,
         hooks=args.hooks,
@@ -1080,7 +1167,7 @@ def cmd_hooks_install(args: argparse.Namespace) -> int:
         for info in infos:
             suffix = f" (chains {info.owner})" if info.owner else ""
             print(f"{info.hook}: installed {info.path}{suffix}")
-        for warning in hook_manager_warnings(detect_environment(cwd=repo_cwd)):
+        for warning in hook_manager_warnings(_lazy("detect_environment")(cwd=repo_cwd)):
             print(f"warning: {warning}")
     return 0
 
@@ -1088,7 +1175,7 @@ def cmd_hooks_install(args: argparse.Namespace) -> int:
 def cmd_hooks_status(args: argparse.Namespace) -> int:
     root = command_root(args, create=False)
     repo_cwd = _repo_cwd_for_args(args, root)
-    infos = hook_status(cwd=repo_cwd, hooks=args.hooks)
+    infos = _lazy("hook_status")(cwd=repo_cwd, hooks=args.hooks)
     if args.json:
         print_json([asdict(info) for info in infos])
     else:
@@ -1102,7 +1189,7 @@ def cmd_hooks_status(args: argparse.Namespace) -> int:
 def cmd_hooks_uninstall(args: argparse.Namespace) -> int:
     root = command_root(args, create=False)
     repo_cwd = _repo_cwd_for_args(args, root)
-    infos = uninstall_hooks(cwd=repo_cwd, hooks=args.hooks, root=root)
+    infos = _lazy("uninstall_hooks")(cwd=repo_cwd, hooks=args.hooks, root=root)
     if args.json:
         print_json([asdict(info) for info in infos])
     else:
@@ -1122,7 +1209,7 @@ def cmd_hooks_record(args: argparse.Namespace) -> int:
         target_common = git_common_root(repo_cwd)
         if caller_common is not None and caller_common == target_common:
             repo_cwd = None
-    record_hook_event(
+    _lazy("record_hook_event")(
         root,
         hook=args.hook,
         original_exit_code=args.original_exit_code,
@@ -1144,7 +1231,7 @@ def cmd_hooks_record(args: argparse.Namespace) -> int:
 def cmd_skills_install_codex(args: argparse.Namespace) -> int:
     root = command_root(args, create=True)
     repo_cwd = _repo_cwd_for_args(args, root)
-    installed = install_codex_skill(
+    installed = _lazy("install_codex_skill")(
         root,
         target=args.target,
         force=args.force,
@@ -1162,7 +1249,7 @@ def cmd_skills_install_codex(args: argparse.Namespace) -> int:
 def cmd_skills_install_generic(args: argparse.Namespace) -> int:
     root = command_root(args, create=True)
     repo_cwd = _repo_cwd_for_args(args, root)
-    installed = install_generic_guidance(
+    installed = _lazy("install_generic_guidance")(
         root,
         target=args.target,
         force=args.force,
@@ -1187,19 +1274,19 @@ def cmd_setup(args: argparse.Namespace) -> int:
         return 0
     root = command_root(args, create=False)
     repo_cwd = _repo_cwd_for_args(args, root)
-    environment = detect_environment(cwd=repo_cwd)
+    environment = _lazy("detect_environment")(cwd=repo_cwd)
     selection = resolve_setup_selection(args, environment)
     if args.no_hooks:
         init_root(root)
         hooks = []
     else:
-        hooks = install_hooks(root, cwd=repo_cwd, force=args.force)
+        hooks = _lazy("install_hooks")(root, cwd=repo_cwd, force=args.force)
     skill = None
     if args.codex_skill != "none":
-        skill = install_codex_skill(root, target=args.codex_skill, force=args.force, cwd=repo_cwd)
+        skill = _lazy("install_codex_skill")(root, target=args.codex_skill, force=args.force, cwd=repo_cwd)
     generic = None
     if selection["install_legacy_generic"]:
-        generic = install_generic_guidance(
+        generic = _lazy("install_generic_guidance")(
             root,
             target=args.install_generic,
             force=args.force,
@@ -1208,14 +1295,14 @@ def cmd_setup(args: argparse.Namespace) -> int:
     integrations = []
     names = selection["integrations"]
     if names:
-        integrations = install_integrations(
+        integrations = _lazy("install_integrations")(
             root,
             names,
             target=args.integration_target,
             force=args.force,
             cwd=repo_cwd,
         )
-    gitignore = ensure_agentdir_ignored(
+    gitignore = _lazy("ensure_agentdir_ignored")(
         target=selected_gitignore_target(args),
         cwd=repo_cwd or Path.cwd(),
     )
@@ -1259,7 +1346,7 @@ def cmd_adopt(args: argparse.Namespace) -> int:
         return 0
     root = command_root(args, create=False)
     repo_cwd = _repo_cwd_for_args(args, root)
-    environment = detect_environment(cwd=repo_cwd)
+    environment = _lazy("detect_environment")(cwd=repo_cwd)
     selection = resolve_setup_selection(args, environment)
     if args.if_needed and (root / "VERSION").is_file():
         paths = require_root(root)
@@ -1276,7 +1363,7 @@ def cmd_adopt(args: argparse.Namespace) -> int:
                 "changed": False,
                 "reason": "already_adopted",
             },
-            "doctor": run_doctor(paths.root).as_dict(),
+            "doctor": _lazy("run_doctor")(paths.root).as_dict(),
             "next": 'agentdir work start "<task>"',
             "environment": environment,
             "adjustments": [],
@@ -1299,13 +1386,13 @@ def cmd_adopt(args: argparse.Namespace) -> int:
         init_root(root)
         hooks = []
     else:
-        hooks = install_hooks(root, cwd=repo_cwd, force=args.force)
+        hooks = _lazy("install_hooks")(root, cwd=repo_cwd, force=args.force)
     skill = None
     if args.install_skill != "none":
-        skill = install_codex_skill(root, target=args.install_skill, force=args.force, cwd=repo_cwd)
+        skill = _lazy("install_codex_skill")(root, target=args.install_skill, force=args.force, cwd=repo_cwd)
     generic = None
     if selection["install_legacy_generic"]:
-        generic = install_generic_guidance(
+        generic = _lazy("install_generic_guidance")(
             root,
             target=args.install_generic,
             force=args.force,
@@ -1314,18 +1401,18 @@ def cmd_adopt(args: argparse.Namespace) -> int:
     integrations = []
     names = selection["integrations"]
     if names:
-        integrations = install_integrations(
+        integrations = _lazy("install_integrations")(
             root,
             names,
             target=args.integration_target,
             force=args.force,
             cwd=repo_cwd,
         )
-    gitignore = ensure_agentdir_ignored(
+    gitignore = _lazy("ensure_agentdir_ignored")(
         target=selected_gitignore_target(args),
         cwd=repo_cwd or Path.cwd(),
     )
-    result = adopt_repo(
+    result = _lazy("adopt_repo")(
         root,
         install_hooks_result=[asdict(info) for info in hooks],
         codex_skill_path=str(skill.path) if skill and not skill.skipped else None,
@@ -1363,18 +1450,19 @@ def cmd_unadopt(args: argparse.Namespace) -> int:
     hooks = (
         []
         if args.no_hooks
-        else uninstall_hooks(cwd=repo_cwd, root=root)
+        else _lazy("uninstall_hooks")(cwd=repo_cwd, root=root)
         if args.apply
         else hooks_uninstall_plan(cwd=repo_cwd)
     )
-    project_integrations = uninstall_integrations(
+    uninstall_integrations_fn = _lazy("uninstall_integrations")
+    project_integrations = uninstall_integrations_fn(
         root,
         ["all", "rulesync"],
         target="project",
         apply=args.apply,
         cwd=repo_cwd,
     )
-    store_integrations = uninstall_integrations(
+    store_integrations = uninstall_integrations_fn(
         root,
         ["all", "rulesync"],
         target="store",
@@ -1406,7 +1494,7 @@ def cmd_unadopt(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     root = command_root(args)
     repo_cwd = _repo_cwd_for_args(args, root)
-    status = build_status(
+    status = _lazy("build_status")(
         root,
         scope=args.scope,
         rebuild=not args.no_rebuild,
@@ -1415,13 +1503,13 @@ def cmd_status(args: argparse.Namespace) -> int:
     if args.json:
         print_json(status)
     else:
-        print(format_status(status), end="")
+        print(_lazy("format_status")(status), end="")
     return 0 if status["health"]["ok"] else 1
 
 
 def cmd_work_start(args: argparse.Namespace) -> int:
     root = command_root(args, create=True)
-    result = start_work(
+    result = _lazy("start_work")(
         root,
         args.task,
         actor=args.actor,
@@ -1439,7 +1527,7 @@ def cmd_work_start(args: argparse.Namespace) -> int:
         print_json(result)
     else:
         print(
-            format_work_start(
+            _lazy("format_work_start")(
                 result,
                 invocation=args.invocation,
                 command_root=root,
@@ -1464,7 +1552,7 @@ def cmd_work_context(args: argparse.Namespace) -> int:
             invocation=args.invocation,
             command_root=root,
         )
-        expand_work_context(
+        _lazy("expand_work_context")(
             root,
             source_selector=args.expand_source,
             page=page,
@@ -1475,7 +1563,7 @@ def cmd_work_context(args: argparse.Namespace) -> int:
         )
         return 0
     if args.show:
-        result = show_work_context(
+        result = _lazy("show_work_context")(
             root,
             session_id=args.session,
             pack_id=args.pack,
@@ -1484,7 +1572,7 @@ def cmd_work_context(args: argparse.Namespace) -> int:
             print_json(result)
         else:
             print(
-                format_work_start(
+                _lazy("format_work_start")(
                     result,
                     invocation=args.invocation,
                     command_root=root,
@@ -1495,7 +1583,7 @@ def cmd_work_context(args: argparse.Namespace) -> int:
     if not args.reason:
         raise AgentDirError("Context review reason is required")
     disposition = "used" if args.sources else "no_relevant" if args.none_relevant else "skipped"
-    result = review_work_context(
+    result = _lazy("review_work_context")(
         root,
         disposition=disposition,
         reason=args.reason,
@@ -1522,7 +1610,7 @@ def cmd_work_finish(args: argparse.Namespace) -> int:
     if args.brief and not args.json:
         raise AgentDirError("--brief requires --json")
     claims_text = read_body(args.claims) if args.claims is not None else None
-    result = finish_work(
+    result = _lazy("finish_work")(
         command_root(args),
         session_id=args.session,
         actor=args.actor,
@@ -1533,7 +1621,7 @@ def cmd_work_finish(args: argparse.Namespace) -> int:
     )
     if args.json:
         payload = (
-            brief_work_finish(result)
+            _lazy("brief_work_finish")(result)
             if args.brief
             else {key: value for key, value in result.items() if key != "rendered"}
         )
@@ -1545,7 +1633,7 @@ def cmd_work_finish(args: argparse.Namespace) -> int:
 
 def cmd_report_final(args: argparse.Namespace) -> int:
     claims_text = read_body(args.claims) if args.claims is not None else None
-    report = build_final_report(
+    report = _lazy("build_final_report")(
         command_root(args),
         session_id=args.session,
         run_health_check=not args.no_doctor,
@@ -1554,50 +1642,50 @@ def cmd_report_final(args: argparse.Namespace) -> int:
     if args.format == "json":
         print_json(report)
     else:
-        print(format_final_report(report), end="")
+        print(_lazy("format_final_report")(report), end="")
     return 0
 
 
 def cmd_summarize(args: argparse.Namespace) -> int:
-    summary = summarize_session(command_root(args), args.session)
+    summary = _lazy("summarize_session")(command_root(args), args.session)
     if args.json:
         print_json(summary)
     else:
-        print(format_summary(summary))
+        print(_lazy("format_summary")(summary))
     return 0
 
 
 def cmd_evidence(args: argparse.Namespace) -> int:
-    rows = evidence_rows(command_root(args), args.session)
+    rows = _lazy("evidence_rows")(command_root(args), args.session)
     if args.brief:
-        brief = evidence_brief(rows, family=args.family, failed=args.failed)
+        brief = _lazy("evidence_brief")(rows, family=args.family, failed=args.failed)
         if args.json:
             print_json(brief)
         else:
-            print(format_evidence_brief(brief))
+            print(_lazy("format_evidence_brief")(brief))
         return 0
     if args.family or args.failed:
-        rows = filter_evidence(rows, family=args.family, failed=args.failed)
+        rows = _lazy("filter_evidence")(rows, family=args.family, failed=args.failed)
     if args.json:
         print_json(rows)
     else:
-        print(format_evidence(rows))
+        print(_lazy("format_evidence")(rows))
     return 0
 
 
 def cmd_timeline(args: argparse.Namespace) -> int:
-    rows = timeline_rows(command_root(args), args.session, limit=args.limit)
+    rows = _lazy("timeline_rows")(command_root(args), args.session, limit=args.limit)
     if args.json:
         print_json(rows)
     else:
-        print(format_timeline(rows))
+        print(_lazy("format_timeline")(rows))
     return 0
 
 
 def cmd_integrations_install(args: argparse.Namespace) -> int:
     root = command_root(args, create=args.target == "store")
     repo_cwd = _repo_cwd_for_args(args, root)
-    result = install_integrations(
+    result = _lazy("install_integrations")(
         root,
         [args.name],
         target=args.target,
@@ -1615,7 +1703,7 @@ def cmd_integrations_install(args: argparse.Namespace) -> int:
 def cmd_integrations_doctor(args: argparse.Namespace) -> int:
     root = command_root(args, create=False)
     repo_cwd = _repo_cwd_for_args(args, root)
-    result = integration_doctor(root, ["all"], target=args.target, cwd=repo_cwd)
+    result = _lazy("integration_doctor")(root, ["all"], target=args.target, cwd=repo_cwd)
     if args.json:
         print_json(result)
     else:
@@ -1628,7 +1716,7 @@ def cmd_integrations_doctor(args: argparse.Namespace) -> int:
 def cmd_memory_search(args: argparse.Namespace) -> int:
     root = command_root(args)
     if not args.no_rebuild:
-        update_index(root)
+        _lazy("update_index")(root)
     search_kwargs = {
         "session_id": args.session,
         "event_type": args.type,
@@ -1643,25 +1731,26 @@ def cmd_memory_search(args: argparse.Namespace) -> int:
         "min_score": args.min_score,
         "retrieval_mode": args.retrieval,
     }
-    rows = search_federated_memory(
+    rows = _lazy("search_federated_memory")(
         root,
         args.query,
         rebuild=not args.no_rebuild,
         group=args.group,
         **search_kwargs,
-    ) if args.federated or args.group else search_memory(root, args.query, **search_kwargs)
+    ) if args.federated or args.group else _lazy("search_memory")(root, args.query, **search_kwargs)
     if args.json:
         print_json(rows)
     else:
-        print(format_federated_hits(rows) if args.federated or args.group else format_memory_hits(rows))
+        formatter = _lazy("format_federated_hits") if args.federated or args.group else _lazy("format_memory_hits")
+        print(formatter(rows))
     return 0
 
 
 def cmd_memory_explain(args: argparse.Namespace) -> int:
     root = command_root(args)
     if not args.no_rebuild:
-        update_index(root)
-    explanation = explain_memory_match(
+        _lazy("update_index")(root)
+    explanation = _lazy("explain_memory_match")(
         root,
         args.query,
         source_id=args.source,
@@ -1671,15 +1760,15 @@ def cmd_memory_explain(args: argparse.Namespace) -> int:
     if args.json:
         print_json(explanation)
     else:
-        print(format_memory_explanation(explanation))
+        print(_lazy("format_memory_explanation")(explanation))
     return 0
 
 
 def cmd_memory_stats(args: argparse.Namespace) -> int:
     root = command_root(args)
     if not args.no_rebuild:
-        update_index(root)
-    stats = memory_stats(root)
+        _lazy("update_index")(root)
+    stats = _lazy("memory_stats")(root)
     if args.json:
         print_json(stats)
     else:
@@ -1698,8 +1787,8 @@ def cmd_memory_stats(args: argparse.Namespace) -> int:
 def cmd_memory_backend_list(args: argparse.Namespace) -> int:
     root = command_root(args)
     if not args.no_rebuild:
-        update_index(root)
-    status = memory_backend_status(root)
+        _lazy("update_index")(root)
+    status = _lazy("memory_backend_status")(root)
     if args.json:
         print_json(status)
     else:
@@ -1715,8 +1804,8 @@ def cmd_memory_backend_list(args: argparse.Namespace) -> int:
 
 def cmd_memory_backend_configure(args: argparse.Namespace) -> int:
     root = command_root(args, create=True)
-    update_index(root)
-    status = configure_vector_backend(root, args.backend)
+    _lazy("update_index")(root)
+    status = _lazy("configure_vector_backend")(root, args.backend)
     if args.json:
         print_json(status)
     else:
@@ -1727,8 +1816,8 @@ def cmd_memory_backend_configure(args: argparse.Namespace) -> int:
 
 def cmd_memory_embeddings_configure(args: argparse.Namespace) -> int:
     root = command_root(args, create=True)
-    update_index(root)
-    status = configure_embeddings(root, args.provider, model=args.model)
+    _lazy("update_index")(root)
+    status = _lazy("configure_embeddings")(root, args.provider, model=args.model)
     if args.json:
         print_json(status)
     else:
@@ -1740,7 +1829,7 @@ def cmd_memory_embeddings_configure(args: argparse.Namespace) -> int:
 
 
 def cmd_memory_reranker_configure(args: argparse.Namespace) -> int:
-    result = configure_context_reranker(command_root(args, create=True), args.provider)
+    result = _lazy("configure_context_reranker")(command_root(args, create=True), args.provider)
     if args.json:
         print_json(result)
     else:
@@ -1752,8 +1841,8 @@ def cmd_memory_reranker_configure(args: argparse.Namespace) -> int:
 
 def cmd_memory_team_configure(args: argparse.Namespace) -> int:
     root = command_root(args, create=True)
-    update_index(root)
-    status = configure_team_backend(root, args.backend)
+    _lazy("update_index")(root)
+    status = _lazy("configure_team_backend")(root, args.backend)
     if args.json:
         print_json(status)
     else:
@@ -1763,7 +1852,7 @@ def cmd_memory_team_configure(args: argparse.Namespace) -> int:
 
 
 def cmd_memory_daemon_start(args: argparse.Namespace) -> int:
-    status = start_memory_daemon(
+    status = _lazy("start_memory_daemon")(
         command_root(args, create=True),
         interval=args.interval,
         group=args.group,
@@ -1772,30 +1861,30 @@ def cmd_memory_daemon_start(args: argparse.Namespace) -> int:
     if args.json:
         print_json(status)
     else:
-        print(format_memory_daemon_status(status), end="")
+        print(_lazy("format_memory_daemon_status")(status), end="")
     return 0
 
 
 def cmd_memory_daemon_status(args: argparse.Namespace) -> int:
-    status = memory_daemon_status(command_root(args))
+    status = _lazy("memory_daemon_status")(command_root(args))
     if args.json:
         print_json(status)
     else:
-        print(format_memory_daemon_status(status), end="")
+        print(_lazy("format_memory_daemon_status")(status), end="")
     return 0
 
 
 def cmd_memory_daemon_stop(args: argparse.Namespace) -> int:
-    status = stop_memory_daemon(command_root(args), timeout=args.timeout)
+    status = _lazy("stop_memory_daemon")(command_root(args), timeout=args.timeout)
     if args.json:
         print_json(status)
     else:
-        print(format_memory_daemon_status(status), end="")
+        print(_lazy("format_memory_daemon_status")(status), end="")
     return 0
 
 
 def cmd_memory_daemon_run(args: argparse.Namespace) -> int:
-    status = run_memory_daemon(
+    status = _lazy("run_memory_daemon")(
         command_root(args, create=True),
         interval=args.interval,
         group=args.group,
@@ -1804,15 +1893,15 @@ def cmd_memory_daemon_run(args: argparse.Namespace) -> int:
     if args.json:
         print_json(status)
     else:
-        print(format_memory_daemon_status(status), end="")
+        print(_lazy("format_memory_daemon_status")(status), end="")
     return 0
 
 
 def cmd_context_build(args: argparse.Namespace) -> int:
     root = command_root(args, create=args.emit)
-    if args.emit and not args.session and read_current_session(root) is None:
-        ensure_session(root, title=f"Context pack: {args.task}")
-    pack = build_context_pack(
+    if args.emit and not args.session and _lazy("read_current_session")(root) is None:
+        _lazy("ensure_session")(root, title=f"Context pack: {args.task}")
+    pack = _lazy("build_context_pack")(
         root,
         args.task,
         session_id=args.session,
@@ -1826,7 +1915,7 @@ def cmd_context_build(args: argparse.Namespace) -> int:
     )
     emitted = None
     if args.emit:
-        emitted = emit_context_pack(
+        emitted = _lazy("emit_context_pack")(
             root,
             pack,
             selection_policy={
@@ -1841,7 +1930,7 @@ def cmd_context_build(args: argparse.Namespace) -> int:
             scope=args.group or ("federated" if args.federated else args.scope or "project"),
         )
     if args.output:
-        path = write_context_pack(args.output, pack, as_json=args.json)
+        path = _lazy("write_context_pack")(args.output, pack, as_json=args.json)
         if emitted and args.json:
             print_json(
                 {
@@ -1873,14 +1962,14 @@ def cmd_context_build(args: argparse.Namespace) -> int:
         else:
             print_json(pack)
     else:
-        print(format_context_pack(pack), end="")
+        print(_lazy("format_context_pack")(pack), end="")
         if emitted:
             print(f"\nContext pack: {emitted.manifest['pack_id']}")
     return 0
 
 
 def cmd_context_consume(args: argparse.Namespace) -> int:
-    result = consume_context_sources(
+    result = _lazy("consume_context_sources")(
         command_root(args),
         pack_id=args.pack,
         source_ids=args.sources,
@@ -1898,7 +1987,7 @@ def cmd_context_consume(args: argparse.Namespace) -> int:
 
 
 def cmd_context_cite(args: argparse.Namespace) -> int:
-    citation = cite_context_sources(
+    citation = _lazy("cite_context_sources")(
         command_root(args),
         pack_id=args.pack,
         source_ids=args.sources,
@@ -1914,44 +2003,44 @@ def cmd_context_cite(args: argparse.Namespace) -> int:
 
 
 def cmd_audit_context(args: argparse.Namespace) -> int:
-    audit = audit_context_pack(command_root(args), args.pack)
+    audit = _lazy("audit_context_pack")(command_root(args), args.pack)
     if args.json:
         print_json(audit)
     else:
-        print(format_context_audit(audit))
+        print(_lazy("format_context_audit")(audit))
     return 0
 
 
 def cmd_audit_session(args: argparse.Namespace) -> int:
-    audit = audit_session(command_root(args), args.session, strict=args.strict)
+    audit = _lazy("audit_session")(command_root(args), args.session, strict=args.strict)
     if args.json:
         print_json(audit)
     else:
-        print(format_session_audit(audit))
-    return strict_session_exit_code(audit) if args.strict else 0
+        print(_lazy("format_session_audit")(audit))
+    return _lazy("strict_session_exit_code")(audit) if args.strict else 0
 
 
 def cmd_audit_claims(args: argparse.Namespace) -> int:
     root = command_root(args)
     if args.text is None:
-        audit = audit_recorded_claims(root, args.session, strict=args.strict)
+        audit = _lazy("audit_recorded_claims")(root, args.session, strict=args.strict)
     else:
-        audit = audit_claims(root, read_body(args.text), args.session, strict=args.strict)
+        audit = _lazy("audit_claims")(root, read_body(args.text), args.session, strict=args.strict)
     if args.json:
         print_json(audit)
     else:
-        print(format_claims_audit(audit))
-    return strict_claims_exit_code(audit) if args.strict else 0
+        print(_lazy("format_claims_audit")(audit))
+    return _lazy("strict_claims_exit_code")(audit) if args.strict else 0
 
 
 def cmd_claim(args: argparse.Namespace) -> int:
     if args.retract:
-        outcome = OUTCOME_RETRACTED
+        outcome = _lazy("OUTCOME_RETRACTED")
     elif args.failed:
-        outcome = OUTCOME_FAILED
+        outcome = _lazy("OUTCOME_FAILED")
     else:
-        outcome = OUTCOME_PASSED
-    result = record_claim(
+        outcome = _lazy("OUTCOME_PASSED")
+    result = _lazy("record_claim")(
         command_root(args, create=True),
         args.family,
         outcome,
@@ -1967,11 +2056,11 @@ def cmd_claim(args: argparse.Namespace) -> int:
 
 
 def cmd_claim_list(args: argparse.Namespace) -> int:
-    claims = recorded_claims(command_root(args), args.session)
+    claims = _lazy("recorded_claims")(command_root(args), args.session)
     if args.json:
         print_json({"claims": claims})
     else:
-        print(format_claims(claims))
+        print(_lazy("format_claims")(claims))
     return 0
 
 
@@ -2164,7 +2253,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_scope_args(roots_register)
     roots_register.add_argument("path")
     roots_register.add_argument("--name")
-    roots_register.add_argument("--visibility", choices=VISIBILITY_CHOICES, default="private")
+    roots_register.add_argument("--visibility", choices=_VISIBILITY_CHOICES, default="private")
     roots_register.add_argument("--json", action="store_true")
     roots_register.set_defaults(func=cmd_roots_register)
     roots_list = roots_sub.add_parser("list")
@@ -2248,8 +2337,8 @@ def build_parser() -> argparse.ArgumentParser:
     query.add_argument("--text")
     query.add_argument("--semantic")
     query.add_argument("--federated", action="store_true")
-    query.add_argument("--retrieval", choices=RETRIEVAL_MODES, default=RETRIEVAL_AUTO)
-    query.add_argument("--min-score", type=float, default=DEFAULT_MIN_SCORE)
+    query.add_argument("--retrieval", choices=_RETRIEVAL_MODES, default=_RETRIEVAL_AUTO)
+    query.add_argument("--min-score", type=float, default=_DEFAULT_MIN_SCORE)
     query.add_argument("--since")
     query.add_argument("--until")
     query.add_argument("--limit", type=int, default=100)
@@ -2287,8 +2376,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument("--name")
     run.add_argument("--cwd")
-    run.add_argument("--max-capture-bytes", type=int, default=DEFAULT_MAX_CAPTURE_BYTES)
+    run.add_argument("--max-capture-bytes", type=int, default=_DEFAULT_MAX_CAPTURE_BYTES)
     run.add_argument("--no-redact", action="store_true")
+    run.add_argument(
+        "--scrub-env",
+        action="store_true",
+        help="strip common secret/credential environment variables from the child process",
+    )
     run.add_argument("--timeout", type=float, help="kill the command after this many seconds (exit 124)")
     run.add_argument("--json", action="store_true", help="print a JSON run summary after the command output")
     run.add_argument("command", nargs=argparse.REMAINDER)
@@ -2353,7 +2447,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     setup.add_argument("--integration-target", choices=("project", "store"), default="project")
-    setup.add_argument("--gitignore", choices=GITIGNORE_CHOICES, default="ask")
+    setup.add_argument("--gitignore", choices=_GITIGNORE_CHOICES, default="ask")
     setup.add_argument("--dry-run", action="store_true")
     setup.add_argument("--force", action="store_true")
     setup.add_argument("--json", action="store_true")
@@ -2373,7 +2467,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     adopt.add_argument("--integration-target", choices=("project", "store"), default="project")
-    adopt.add_argument("--gitignore", choices=GITIGNORE_CHOICES, default="ask")
+    adopt.add_argument("--gitignore", choices=_GITIGNORE_CHOICES, default="ask")
     adopt.add_argument("--no-hooks", action="store_true")
     adopt.add_argument(
         "--if-needed",
@@ -2396,7 +2490,7 @@ def build_parser() -> argparse.ArgumentParser:
     integrations_sub = integrations.add_subparsers(dest="integrations_command", required=True)
     integrations_install = integrations_sub.add_parser("install")
     add_scope_args(integrations_install)
-    integrations_install.add_argument("name", choices=(*INTEGRATION_NAMES, "all"))
+    integrations_install.add_argument("name", choices=(*_INTEGRATION_NAMES, "all"))
     integrations_install.add_argument("--target", choices=("project", "store"), required=True)
     integrations_install.add_argument("--force", action="store_true")
     integrations_install.add_argument("--json", action="store_true")
@@ -2426,8 +2520,8 @@ def build_parser() -> argparse.ArgumentParser:
     work_start.add_argument("--memory-limit", type=int, default=8)
     work_start.add_argument("--evidence-limit", type=int, default=20)
     work_start.add_argument("--recent-limit", type=int, default=5)
-    work_start.add_argument("--min-score", type=float, default=DEFAULT_MIN_SCORE)
-    work_start.add_argument("--retrieval", choices=RETRIEVAL_MODES, default=RETRIEVAL_AUTO)
+    work_start.add_argument("--min-score", type=float, default=_DEFAULT_MIN_SCORE)
+    work_start.add_argument("--retrieval", choices=_RETRIEVAL_MODES, default=_RETRIEVAL_AUTO)
     work_start.add_argument("--json", action="store_true")
     work_start.set_defaults(func=cmd_work_start)
     work_context = work_sub.add_parser("context")
@@ -2450,7 +2544,7 @@ def build_parser() -> argparse.ArgumentParser:
     disposition.add_argument("--none-relevant", action="store_true")
     disposition.add_argument("--skip", action="store_true")
     work_context.add_argument("--reason")
-    work_context.add_argument("--purpose", choices=CONSUMPTION_PURPOSES, default="plan")
+    work_context.add_argument("--purpose", choices=_CONSUMPTION_PURPOSES, default="plan")
     work_context.add_argument("--actor", default="agent")
     work_context.add_argument("--page", type=int, help="1-based page for --expand")
     context_target = work_context.add_mutually_exclusive_group()
@@ -2493,7 +2587,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_scope_args(evidence)
     evidence.add_argument("--session")
     evidence.add_argument("--brief", action="store_true")
-    evidence.add_argument("--family", choices=EVIDENCE_FAMILIES)
+    evidence.add_argument("--family", choices=_EVIDENCE_FAMILIES)
     evidence.add_argument("--failed", action="store_true")
     evidence.add_argument("--json", action="store_true")
     evidence.set_defaults(func=cmd_evidence)
@@ -2520,8 +2614,8 @@ def build_parser() -> argparse.ArgumentParser:
     memory_search.add_argument("--since")
     memory_search.add_argument("--until")
     memory_search.add_argument("--limit", type=int, default=10)
-    memory_search.add_argument("--min-score", type=float, default=DEFAULT_MIN_SCORE)
-    memory_search.add_argument("--retrieval", choices=RETRIEVAL_MODES, default=RETRIEVAL_AUTO)
+    memory_search.add_argument("--min-score", type=float, default=_DEFAULT_MIN_SCORE)
+    memory_search.add_argument("--retrieval", choices=_RETRIEVAL_MODES, default=_RETRIEVAL_AUTO)
     memory_search.add_argument("--federated", action="store_true")
     memory_search.add_argument("--group")
     memory_search.add_argument("--no-rebuild", action="store_true")
@@ -2534,8 +2628,8 @@ def build_parser() -> argparse.ArgumentParser:
     memory_explain.add_argument("--min-score", type=float, default=0.0)
     memory_explain.add_argument(
         "--retrieval",
-        choices=RETRIEVAL_EXECUTION_MODES,
-        default=RETRIEVAL_AUTO,
+        choices=_RETRIEVAL_EXECUTION_MODES,
+        default=_RETRIEVAL_AUTO,
     )
     memory_explain.add_argument("--no-rebuild", action="store_true")
     memory_explain.add_argument("--json", action="store_true")
@@ -2616,8 +2710,8 @@ def build_parser() -> argparse.ArgumentParser:
     context_build.add_argument("--memory-limit", type=int, default=8)
     context_build.add_argument("--evidence-limit", type=int, default=20)
     context_build.add_argument("--recent-limit", type=int, default=5)
-    context_build.add_argument("--min-score", type=float, default=DEFAULT_MIN_SCORE)
-    context_build.add_argument("--retrieval", choices=RETRIEVAL_MODES, default=RETRIEVAL_AUTO)
+    context_build.add_argument("--min-score", type=float, default=_DEFAULT_MIN_SCORE)
+    context_build.add_argument("--retrieval", choices=_RETRIEVAL_MODES, default=_RETRIEVAL_AUTO)
     context_build.add_argument("--federated", action="store_true")
     context_build.add_argument("--group")
     context_build.add_argument("--output")
@@ -2628,7 +2722,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_scope_args(context_consume)
     context_consume.add_argument("--pack", required=True)
     context_consume.add_argument("--source", action="append", dest="sources", required=True)
-    context_consume.add_argument("--purpose", choices=CONSUMPTION_PURPOSES, required=True)
+    context_consume.add_argument("--purpose", choices=_CONSUMPTION_PURPOSES, required=True)
     context_consume.add_argument("--session")
     context_consume.add_argument("--actor", default="agent")
     context_consume.add_argument("--json", action="store_true")
@@ -2682,7 +2776,7 @@ def build_parser() -> argparse.ArgumentParser:
     claim_list_parser.add_argument("--json", action="store_true")
     claim_list_parser.set_defaults(func=cmd_claim_list)
 
-    for family in CLAIM_FAMILIES:
+    for family in _CLAIM_FAMILIES:
         family_parser = claim_sub.add_parser(family, help=f"record a {family} claim")
         add_scope_args(family_parser)
         outcome_group = family_parser.add_mutually_exclusive_group(required=True)
