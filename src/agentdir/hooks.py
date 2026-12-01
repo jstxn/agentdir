@@ -14,7 +14,14 @@ from pathlib import Path
 from .environment import identify_hook_owner
 from .events import emit_event
 from .git import git_branch, git_head, git_output, git_root, git_status_short
-from .sessions import SessionState, current_session_path, end_session, read_current_session, start_session
+from .sessions import (
+    SessionState,
+    current_session_path,
+    end_session,
+    read_current_session,
+    session_pointer_lock,
+    start_session,
+)
 from .store import AgentDirDependencyError, AgentDirError, AgentDirStateError, init_root, paths_for
 
 DEFAULT_HOOKS = ("pre-commit", "post-commit", "pre-push", "post-checkout", "post-merge")
@@ -44,6 +51,15 @@ def _accepts_keyword(func: object, keyword: str) -> bool:
     return keyword in sig.parameters or any(
         param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
     )
+
+
+def _session_pointer_lock_for_cwd(
+    root: str | Path,
+    cwd: str | Path | None = None,
+):
+    if _accepts_keyword(session_pointer_lock, "cwd"):
+        return session_pointer_lock(root, cwd=cwd)  # type: ignore[call-arg]
+    return session_pointer_lock(root)
 
 
 def _read_current_session_for_cwd(
@@ -394,63 +410,67 @@ def record_hook_event(
     cwd: str | Path | None = None,
 ) -> None:
     hook = _validate_hook_name(hook)
-    session = _read_current_session_for_cwd(root, cwd=cwd)
-    created_hook_session = session is None or session.status != "active"
-    if created_hook_session:
-        session = start_session(
-            root,
-            title=f"Git hook {hook}",
-            actor="git",
-            note="AgentDir background git hook session.",
-            cwd=cwd,
-        )
     stdin_text = ""
     if stdin_file:
         path = Path(stdin_file)
         if path.is_file():
             stdin_text = path.read_text(encoding="utf-8", errors="replace")[:32_000]
+    branch = git_branch(cwd) or ""
+    head = git_head(cwd)
+    status_short = git_status_short(cwd)
     body = "\n".join(
         [
             f"hook={hook}",
             f"original_exit_code={original_exit_code}",
             f"args={json.dumps(hook_args or [])}",
-            f"branch={git_branch(cwd) or ''}",
-            f"git_head={git_head(cwd) or ''}",
+            f"branch={branch}",
+            f"git_head={head or ''}",
             f"recorded_at={datetime.now(UTC).isoformat()}",
             "",
             "git_status_short:",
-            git_status_short(cwd),
+            status_short,
             "",
             "stdin:",
             stdin_text,
         ]
     )
-    emit_event(
-        root,
-        session_id=session.session_id,
-        event_type=f"git.hook.{hook}",
-        subject=f"git hook {hook} exit {original_exit_code}",
-        from_actor="git",
-        body=body,
-        git_head=git_head(cwd),
-        tool="git",
-        tool_exit_code=original_exit_code,
-    )
-    if created_hook_session:
-        end_kwargs: dict[str, object] = {
-            "status": "completed",
-            "summary": f"Recorded git hook {hook} exit {original_exit_code}.",
-            "actor": "git",
-            "expected_session_id": session.session_id,
-        }
-        if _accepts_keyword(end_session, "cwd"):
-            end_kwargs["cwd"] = cwd
-        try:
-            end_session(root, **end_kwargs)  # type: ignore[arg-type]
-        except AgentDirStateError:
-            # A concurrent caller replaced or ended the active session before
-            # the background hook finished; leave the replacement untouched.
-            pass
+    with _session_pointer_lock_for_cwd(root, cwd=cwd):
+        session = _read_current_session_for_cwd(root, cwd=cwd)
+        created_hook_session = session is None or session.status != "active"
+        if created_hook_session:
+            session = start_session(
+                root,
+                title=f"Git hook {hook}",
+                actor="git",
+                note="AgentDir background git hook session.",
+                cwd=cwd,
+            )
+        emit_event(
+            root,
+            session_id=session.session_id,
+            event_type=f"git.hook.{hook}",
+            subject=f"git hook {hook} exit {original_exit_code}",
+            from_actor="git",
+            body=body,
+            git_head=head,
+            tool="git",
+            tool_exit_code=original_exit_code,
+        )
+        if created_hook_session:
+            end_kwargs: dict[str, object] = {
+                "status": "completed",
+                "summary": f"Recorded git hook {hook} exit {original_exit_code}.",
+                "actor": "git",
+                "expected_session_id": session.session_id,
+            }
+            if _accepts_keyword(end_session, "cwd"):
+                end_kwargs["cwd"] = cwd
+            try:
+                end_session(root, **end_kwargs)  # type: ignore[arg-type]
+            except AgentDirStateError:
+                # A concurrent caller replaced or ended the active session before
+                # the background hook finished; leave the replacement untouched.
+                pass
 
 
 def _hook_script(name: str, original: Path, root: Path) -> str:
@@ -500,14 +520,26 @@ if [ -x "$original" ]; then
 fi
 
 if [ -n "$agentdir_root" ] && command -v agentdir >/dev/null 2>&1; then
-  if [ -n "$stdin_file" ]; then
-    agentdir hooks record --root "$agentdir_root" --hook "$hook_name" --original-exit-code "$original_status" --stdin-file "$stdin_file" -- "$@" >/dev/null 2>&1 || true
+  if [ "${{AGENTDIR_HOOK_SYNC:-0}}" = "1" ]; then
+    if [ -n "$stdin_file" ]; then
+      agentdir hooks record --root "$agentdir_root" --hook "$hook_name" --original-exit-code "$original_status" --stdin-file "$stdin_file" -- "$@" >/dev/null 2>&1 || true
+      rm -f "$stdin_file"
+    else
+      agentdir hooks record --root "$agentdir_root" --hook "$hook_name" --original-exit-code "$original_status" -- "$@" >/dev/null 2>&1 || true
+    fi
   else
-    agentdir hooks record --root "$agentdir_root" --hook "$hook_name" --original-exit-code "$original_status" -- "$@" >/dev/null 2>&1 || true
+    (
+      trap '' HUP
+      if [ -n "$stdin_file" ]; then
+        trap 'rm -f "$stdin_file"' EXIT
+        agentdir hooks record --root "$agentdir_root" --hook "$hook_name" --original-exit-code "$original_status" --stdin-file "$stdin_file" -- "$@" || true
+        rm -f "$stdin_file"
+      else
+        agentdir hooks record --root "$agentdir_root" --hook "$hook_name" --original-exit-code "$original_status" -- "$@" || true
+      fi
+    ) </dev/null >/dev/null 2>&1 &
   fi
-fi
-
-if [ -n "$stdin_file" ]; then
+elif [ -n "$stdin_file" ]; then
   rm -f "$stdin_file"
 fi
 exit "$original_status"

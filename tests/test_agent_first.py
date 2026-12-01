@@ -347,7 +347,11 @@ def test_hooks_install_record_and_uninstall_preserve_original_hook(tmp_path: Pat
         encoding="utf-8",
     )
     shim.chmod(0o755)
-    env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "PYTHONPATH": str(SRC_ROOT)}
+    env = {
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "PYTHONPATH": str(SRC_ROOT),
+        "AGENTDIR_HOOK_SYNC": "1",
+    }
 
     run_cli("hooks", "install", "--hook", "pre-commit", cwd=repo)
     status = run_cli("hooks", "status", "--hook", "pre-commit", "--json", cwd=repo)
