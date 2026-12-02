@@ -95,6 +95,7 @@ agentdir work start "fix checkout failure"
 agentdir work context --expand 1
 agentdir work context --use 1 --reason "prior checkout pattern informs the plan"
 agentdir run -- pytest -q
+agentdir claim test --passed
 agentdir audit session
 agentdir work finish --json --brief
 ```
@@ -176,7 +177,7 @@ This is intentionally boring setup. It prepares the repository once, then agents
 operate AgentDir during normal coding work:
 
 - creates the repo-local `.agentdir` store
-- installs AgentDir-managed git hook shims
+- installs non-blocking AgentDir-managed git hook shims
 - installs the Codex skill into the user skill directory
 - writes managed project guidance for common agent tools
 - asks interactive users whether `.agentdir/` should be added to the project or
@@ -248,8 +249,11 @@ Default adoption writes only local files:
 Managed guidance is wrapped in AgentDir markers. Existing unmanaged content is
 preserved where the target format supports managed blocks. The active hooks
 directory is `.git/hooks` by default and follows `core.hooksPath` or linked
-worktree configuration. In rulesync repos, the source rule replaces the listed
-project guidance files as the managed source of truth.
+worktree configuration. Hook shims record events asynchronously in the
+background so Git commits, pushes, checkouts, and merges do not stall; set
+`AGENTDIR_HOOK_SYNC=1` when synchronous hook recording is needed. In rulesync
+repos, the source rule replaces the listed project guidance files as the managed
+source of truth.
 
 ## Git Worktrees
 
@@ -258,8 +262,11 @@ run inside a linked worktree resolve to the main working tree's `.agentdir`, so
 evidence and memory from all worktrees stay searchable together instead of
 fragmenting into one store per branch.
 
-Each worktree still keeps its own active session, so parallel agents in
-different worktrees do not overwrite each other.
+Each worktree keeps its own active session and workspace-scoped lifecycle
+locks, so parallel agents in different worktrees can start, expand context, and
+finish sessions concurrently without overwriting or blocking each other.
+Contended locks fail cleanly after a bounded timeout (`10s` by default;
+configurable with `AGENTDIR_LOCK_TIMEOUT`) instead of hanging indefinitely.
 
 Agents should probe the resolved store instead of checking whether the current
 checkout contains a physical `.agentdir`:
@@ -331,7 +338,10 @@ raw envelopes -> SQLite index -> memory/search/audit/report
    directory layout. These files are the source of truth.
 2. **Derived indexes**
    SQLite indexes, search tables, memory passages, context packs, and audit
-   views are derived from the raw event files and can be rebuilt.
+   views are derived from the raw event files and can be rebuilt. SQLite runs in
+   WAL mode so concurrent readers and writers do not block each other, rebuilds
+   update healthy databases safely via online backup, and incremental updates
+   use per-mailbox `mtime` watermarks to skip unchanged directories on disk.
 
 Default project layout:
 
@@ -556,8 +566,9 @@ summaries, while preserving source tiers, diversity limits, original retrieval
 scores, current evidence, and the agent's review requirement. Derived session
 summaries are not sent for scoring. Missing credentials, request failures,
 malformed responses, or the three-second worker deadline retain local selection
-and report a fallback reason. There are no retries. Work-start locking stays
-intact; a request may add up to the worker deadline to that locked operation.
+and report a fallback reason. There are no retries. Context retrieval and the
+optional Jev request run before `work start` acquires its commit locks, so the
+worker deadline does not block other sessions or worktrees.
 
 Context JSON and persisted manifests include `reranking` metadata: status,
 model, rubric version, cutoff, candidate identities and sanitized-text hashes,
@@ -580,36 +591,21 @@ agentdir memory search --federated "release evidence"
 
 Each repository remains the canonical owner of its own `.agentdir` store.
 
-## Safety Model
+## Safety & Sandboxing Scope
 
-AgentDir is local-first and advisory by design.
-
-- It records what agents choose to record.
-- It does not replace code review or CI.
-- It does not send data to a hosted AgentDir service.
-- It treats raw envelopes as the source of truth.
-- It redacts common secret-like patterns before persistence.
-- It provides `secrets scan` and `secrets redact --apply` for cleanup.
-
-Useful commands:
-
-```bash
-agentdir doctor
-agentdir secrets scan
-agentdir secrets redact
-agentdir secrets redact --apply
-```
-
-## Security & Sandboxing Scope
-
-AgentDir is a cooperative local flight recorder, not an execution sandbox or a
-tamper-proof enforcement boundary.
+AgentDir is a local-first, cooperative flight recorder—not an execution sandbox
+or a tamper-proof enforcement boundary. It records what agents choose to record,
+sends nothing to a hosted AgentDir service, and complements rather than replaces
+code review, sandboxing, or CI.
 
 What AgentDir does:
 
+- **Keeps raw envelopes recoverable.** Immutable local envelopes are the source
+  of truth; derived SQLite indexes can be rebuilt anytime.
 - **Redacts common secrets before persistence.** Command arguments, captured
   output, and emitted envelope subjects, headers, and bodies are scanned and
-  redacted before writing to disk (`--no-redact` disables this per run).
+  redacted before writing to disk (`--no-redact` disables this per run), with
+  `secrets scan` and `secrets redact --apply` for cleaning up older records.
 - **Bounds captured output.** `agentdir run` caps stored stdout and stderr at
   `--max-capture-bytes` (256 KiB per stream by default) and marks partial
   evidence in session and claim audits.
@@ -634,6 +630,15 @@ What AgentDir does:
     and stripped variable names (`X-AgentDir-Env-Scrubbed-Keys`), never
     values.
 
+Useful health and cleanup commands:
+
+```bash
+agentdir doctor
+agentdir secrets scan
+agentdir secrets redact
+agentdir secrets redact --apply
+```
+
 What AgentDir intentionally leaves to the outer environment:
 
 - **Filesystem, network, process, and privilege isolation.** Use your agent
@@ -641,16 +646,17 @@ What AgentDir intentionally leaves to the outer environment:
   or reach over the network.
 - **Mandatory or tamper-proof enforcement.** Wrapped commands still run as your
   local user, and `.agentdir` stores plain files protected by local filesystem
-  permissions. AgentDir assumes cooperative agents and complements, rather than
-  replaces, sandboxing and CI checks.
+  permissions.
 
 ## Upgrade And Rollback
 
-Upgrade an existing install and refresh current repo adoption:
+Update an existing install and refresh current repo adoption:
 
 ```bash
-agentdir --upgrade
+agentdir update
 ```
+
+(`agentdir --upgrade` remains supported as a legacy alias.)
 
 Rollback to the previous stable release:
 
