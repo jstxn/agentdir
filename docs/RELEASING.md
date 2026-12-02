@@ -1,10 +1,11 @@
 # Releasing AgentDir
 
-AgentDir releases go to GitHub Releases and PyPI. The PyPI distribution is
-`agentdir-cli` (the plain `agentdir` name is held by an unrelated project);
-the importable package and CLI remain `agentdir`. PyPI publishing happens
-automatically: the `publish.yml` workflow builds and uploads to PyPI via
-trusted publishing whenever a GitHub Release is published.
+AgentDir releases go to GitHub Releases, PyPI, and npm. The PyPI distribution
+is `agentdir-cli` (the plain `agentdir` name is held by an unrelated project);
+the importable package and CLI remain `agentdir`. Both PyPI (`agentdir-cli`)
+and npm (`@jstxn/agentdir-pi`) publishing happen automatically via OIDC trusted
+publishing in `.github/workflows/publish.yml` whenever a GitHub Release is
+published.
 
 ## Bump The Version
 
@@ -70,22 +71,31 @@ gh release create v0.11.0 \
   --notes-file docs/releases/v0.11.0.md
 ```
 
-Publishing the release triggers `publish.yml`, which rebuilds the sdist and
-wheel from the tag and uploads them to PyPI as `agentdir-cli`.
+Publishing the release triggers `publish.yml`, which verifies the release tag,
+runs the test suite, publishes `agentdir-cli` to PyPI, and publishes
+`@jstxn/agentdir-pi` to npm with provenance via OIDC trusted publishing.
 
-## Publish The Pi Package
+## Verify The Pi Package On npm
 
-PyPI is automated; npm is not. The Pi package `@jstxn/agentdir-pi` has to be
-published by hand or Pi users stay on the previous version:
+One-time setup on npmjs.com (under `@jstxn/agentdir-pi` → Settings → Trusted
+Publisher → GitHub Actions):
 
-```bash
-npm publish --access public
-```
+- **Organization or user:** `jstxn`
+- **Repository:** `agentdir`
+- **Workflow filename:** `publish.yml`
+- **Environment name:** `npm`
 
-Confirm it landed:
+After the `Publish Release` workflow finishes, confirm `@jstxn/agentdir-pi`
+landed:
 
 ```bash
 npm view @jstxn/agentdir-pi version
+```
+
+If you ever need to publish manually from a local checkout instead:
+
+```bash
+npm publish --access public
 ```
 
 ## Release Verification
