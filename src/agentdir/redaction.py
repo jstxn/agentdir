@@ -5,21 +5,47 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 
+# Private keys are masked as a whole block, not just the BEGIN line. When the
+# END line is missing (truncated output), the base64 lines that follow the
+# BEGIN line are masked instead without swallowing trailing non-key text.
+# Line breaks may be real or JSON-escaped.
+_PEM_BEGIN = r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+_PEM_END = r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+_PEM_BREAK = r"(?:[ \t]*(?:\r?\n|\\[nr])[ \t]*)"
+_PEM_LINE = rf"(?:{_PEM_BREAK}+[A-Za-z0-9+/=]{{16,}})"
+_PEM_TAIL = rf"(?:{_PEM_BREAK}+(?:[A-Za-z0-9+/]+={{1,2}}|[A-Za-z0-9+/=]+(?=$)))"
+# Legacy leftovers written by versions that masked only the BEGIN line:
+# match either up to an END footer, or mixed-case base64 key lines (excluding
+# lowercase hex commit/SHA hashes and leading-'/' filesystem paths).
+_LEGACY_PEM_HEAD = (
+    r"(?![/])(?=[A-Za-z0-9+/=]*[A-Z])(?=[A-Za-z0-9+/=]*[a-z])[A-Za-z0-9+/=]{40,}"
+)
+_PRIVATE_KEY = (
+    rf"{_PEM_BEGIN}[A-Za-z0-9+/=_\s\\:,-]*?{_PEM_END}"
+    rf"|{_PEM_BEGIN}{_PEM_LINE}*{_PEM_TAIL}?"
+    rf"|<redacted:private-key>{_PEM_BREAK}+[A-Za-z0-9+/=_\s\\:,-]*?{_PEM_END}"
+    rf"|<redacted:private-key>{_PEM_BREAK}+{_LEGACY_PEM_HEAD}{_PEM_LINE}*{_PEM_TAIL}?"
+)
+
 SECRET_PATTERNS = [
     ("github-token", re.compile(r"gh[opsu]_[A-Za-z0-9_]{20,}")),
     ("aws-access-key", re.compile(r"AKIA[0-9A-Z]{16}")),
     (
         "key-value-secret",
+        # Covers JSON-quoted and escaped-JSON keys as well as names ending in
+        # SECRET_KEY or SECRET_ACCESS_KEY, while leaving words like
+        # "tokenizer:" or "secret_name=" untouched.
         re.compile(
-            r"(?i)(api[_-]?key|secret|token|password)(?:\\?['\"])?\s*[:=]\s*(?:\\?['\"])?[A-Za-z0-9_./+=-]{12,}"
+            r"(?i)(api[_-]?key|secret(?:[_-]?access)?[_-]?key|secret|token|password)"
+            r"(?:\\?['\"])?\s*[:=]\s*(?:\\?['\"])?[A-Za-z0-9_./+=-]{12,}"
         ),
     ),
-    (
-        "private-key",
-        re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
-        ),
-    ),
+    # The length floor keeps prose such as "the bearer of bad news" intact.
+    ("bearer-token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9_.~+/-]{20,}=*")),
+    # Standalone keys such as sk-proj-... or sk-ant-...; requiring a digit
+    # keeps kebab-case words like sk-learn-tutorial-for-beginners intact.
+    ("api-key", re.compile(r"\bsk-(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{20,}")),
+    ("private-key", re.compile(_PRIVATE_KEY)),
 ]
 
 NON_REDACTABLE_HEADERS = frozenset(
