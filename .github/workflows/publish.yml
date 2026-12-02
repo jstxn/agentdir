@@ -1,4 +1,4 @@
-name: Publish to PyPI
+name: Publish Release
 
 on:
   release:
@@ -67,3 +67,42 @@ jobs:
       - name: Remove non-distribution checksum manifest before PyPI upload
         run: rm -f dist/SHA256SUMS
       - uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-npm:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Ensure npm supports OIDC trusted publishing (>= 11.5.1)
+        run: |
+          node -e '
+            const { execSync } = require("node:child_process");
+            const ver = execSync("npm --version", { encoding: "utf8" }).trim();
+            const [major, minor, patch] = ver.split(".").map(Number);
+            console.log("npm version:", ver);
+            if (major < 11 || (major === 11 && (minor < 5 || (minor === 5 && patch < 1)))) {
+              process.exit(1);
+            }
+          ' || npm install -g npm@latest
+      - name: Verify package.json version matches release tag
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+        run: |
+          node -e '
+            const pkg = require("./package.json");
+            const expected = `v${pkg.version}`;
+            if (process.env.RELEASE_TAG !== expected) {
+              console.error(`release tag ${process.env.RELEASE_TAG} does not match package.json version ${expected}`);
+              process.exit(1);
+            }
+            console.log(`release tag matches package.json: ${expected}`);
+          '
+      - name: Publish Pi package to npm
+        run: npm publish --provenance --access public
